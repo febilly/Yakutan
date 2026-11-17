@@ -223,7 +223,7 @@
     </div>
 
     <script>
-        const RADAR_RANGE_M = 8;         // outer ring
+        const RADAR_RANGE_M = 5;         // outer ring
         const RADAR_R = 100;              // svg units for RADAR_RANGE_M
         const SCALE = RADAR_R / RADAR_RANGE_M;
         const RECENT_SPEECH_S = 6;
@@ -418,7 +418,7 @@
                 status.className = 'pill warn';
                 status.textContent = 'Yakutan 未运行';
             } finally {
-                setTimeout(poll, 250);
+                setTimeout(poll, 80);
             }
         }
 
