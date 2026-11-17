@@ -41,8 +41,40 @@ class PanelApi:
             self._window.destroy()
 
 
+SCENE_DEBUG_WIDTH = 460
+SCENE_DEBUG_HEIGHT = 250
+
+
+def scene_debug_main(url):
+    """VRChat 场景调试悬浮窗：无边框、置顶，固定尺寸。"""
+    panel_api = PanelApi()
+    window = webview.create_window(
+        title='Yakutan Scene Debug',
+        url=url,
+        width=SCENE_DEBUG_WIDTH,
+        height=SCENE_DEBUG_HEIGHT,
+        frameless=True,
+        on_top=True,
+        resizable=True,
+        hidden=True,
+        js_api=panel_api,
+    )
+    panel_api.attach_window(window)
+
+    def on_started():
+        window.resize(SCENE_DEBUG_WIDTH, SCENE_DEBUG_HEIGHT)
+        window.show()
+
+    logging.getLogger('pywebview').setLevel(logging.ERROR)
+    webview.start(func=on_started)
+
+
 def main(argv=None):
     args = argv if argv is not None else sys.argv
+
+    if len(args) >= 2 and args[1] == '--scene-debug':
+        url = args[2] if len(args) >= 3 else "http://127.0.0.1:5001/scene-debug"
+        return scene_debug_main(url)
 
     if len(args) < 2:
         url = "http://127.0.0.1:5001/panel"

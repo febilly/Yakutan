@@ -5051,6 +5051,18 @@ function toggleCollapsible(id) {
 }
 
 // 打开状态小面板
+async function openSceneDebugWindow() {
+    try {
+        const response = await fetch(`${API_BASE}/open-scene-debug`, { method: 'POST' });
+        const result = await response.json();
+        if (!result.success) {
+            showMessage((t('msg.sceneDebugFailed') || '无法打开场景调试窗: ') + result.error, 'error');
+        }
+    } catch (error) {
+        showMessage((t('msg.sceneDebugFailed') || '无法打开场景调试窗: ') + error, 'error');
+    }
+}
+
 async function openMiniPanel() {
     const t = window.i18n ? window.i18n.t : (key) => key;
 

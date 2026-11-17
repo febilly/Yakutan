@@ -422,11 +422,10 @@ async def main(
     set_state(state)
     emit_lifecycle('starting', False)
 
-    # VRChat 场景（分玩家识别时由 realtime-subtitle 经 IPC 发来）只喂给通用 LLM 翻译，
-    # 推断出的说话对象显示在悬浮窗里。
+    # VRChat 场景（分玩家识别时由 realtime-subtitle 经 IPC 发来）只喂给通用 LLM 翻译；
+    # 推断过程可在单独的「场景调试」悬浮窗里查看。
     scene_tracker = get_scene_tracker()
     scene_tracker.reset()
-    scene_tracker.set_addressee_listener(state.set_addressee)
     set_scene_provider(scene_tracker)
 
     state.update_subtitles("", "", False)

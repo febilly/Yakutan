@@ -35,6 +35,7 @@ from vrcx_context_bridge import (
     get_status as get_vrcx_bridge_status,
     store_payload as store_vrcx_context_payload,
 )
+from vrchat_scene import get_scene_tracker
 try:
     from local_inference import (
         LOCAL_INFERENCE_DISPLAY_NAMES,
@@ -1580,6 +1581,36 @@ def open_panel():
         else:
             launch_cmd = [python_exe, panel_script, *panel_args]
 
+        subprocess.Popen(launch_cmd)
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/scene-debug', methods=['GET'])
+def scene_debug_page():
+    """VRChat 场景调试悬浮窗：朝向、正在看谁、说话对象判定。"""
+    return render_template('scene_debug.html')
+
+
+@app.route('/api/vrchat-scene/debug', methods=['GET'])
+def get_vrchat_scene_debug():
+    return jsonify(get_scene_tracker().debug_snapshot())
+
+
+@app.route('/api/open-scene-debug', methods=['POST'])
+def open_scene_debug():
+    """打开 VRChat 场景调试悬浮窗（独立进程，复用 panel_app 的 pywebview 启动）。"""
+    try:
+        import subprocess
+        url = "http://127.0.0.1:5001/scene-debug"
+        if getattr(sys, 'frozen', False):
+            launch_cmd = [sys.executable, '--panel-app', '--scene-debug', url]
+        else:
+            panel_script = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "panel_app.py"
+            )
+            launch_cmd = [sys.executable, panel_script, '--scene-debug', url]
         subprocess.Popen(launch_cmd)
         return jsonify({"success": True})
     except Exception as e:

@@ -161,8 +161,8 @@ class SceneTracker:
         self._utterance_start: Optional[float] = None
         self._utterance_closed_at: Optional[float] = None
         self._current: Optional[Addressee] = None
-        self._addressee_listener: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None
-        self._published: Optional[Dict[str, Any]] = None
+        self._pose: Dict[str, Optional[float]] = {}
+        self._last_inference: Optional[Dict[str, Any]] = None
 
     # ----- input from the IPC peer -----
 
@@ -172,8 +172,12 @@ class SceneTracker:
             if not message.get("active", True):
                 self._active = False
                 self._snapshots.clear()
-                self._publish(None)
+                self._pose = {}
                 return
+            self._pose = {
+                key: _number(message.get(key))
+                for key in ("local_yaw", "local_head_yaw", "local_gaze_yaw")
+            }
             players = []
             for entry in message.get("players") or []:
                 if not isinstance(entry, dict):
@@ -274,11 +278,6 @@ class SceneTracker:
             enabled = False
         return enabled and self._active and now - self._last_scene_at <= SCENE_STALE_SECONDS
 
-    def set_addressee_listener(
-        self, listener: Optional[Callable[[Optional[Dict[str, Any]]], None]]
-    ) -> None:
-        self._addressee_listener = listener
-
     def reset(self) -> None:
         with self._lock:
             self._snapshots.clear()
@@ -287,25 +286,8 @@ class SceneTracker:
             self._utterance_start = None
             self._utterance_closed_at = None
             self._current = None
-            self._publish(None)
-
-    def _publish(self, addressee: Optional[Addressee]) -> None:
-        payload = None
-        if addressee is not None:
-            payload = {
-                "kind": addressee.kind,
-                "name": addressee.name,
-                "confidence": addressee.confidence,
-            }
-        if payload == self._published:
-            return
-        self._published = payload
-        listener = self._addressee_listener
-        if listener is not None:
-            try:
-                listener(payload)
-            except Exception:
-                pass
+            self._pose = {}
+            self._last_inference = None
 
     # ----- inference -----
 
@@ -490,11 +472,14 @@ class SceneTracker:
         now = self._clock()
         with self._lock:
             if not self.is_active(now):
-                self._publish(None)
                 return None
             addressee = self.infer_addressee(text, now)
             self._current = addressee
-            self._publish(addressee)
+            self._last_inference = {
+                "at": now,
+                "text": text,
+                "addressee": addressee.as_dict() if addressee is not None else None,
+            }
             latest = self._latest()
             nearby = []
             if latest is not None:
@@ -509,6 +494,90 @@ class SceneTracker:
                 "addressee": addressee.as_dict() if addressee is not None else None,
                 "nearby": nearby[:PROMPT_NEARBY_MAX],
                 "conversation": self._conversation(now),
+            }
+
+    # ----- diagnostics (scene debug window) -----
+
+    def debug_snapshot(self) -> Dict[str, Any]:
+        """Everything the scene debug window shows, as plain JSON data."""
+        now = self._clock()
+        with self._lock:
+            try:
+                enabled = bool(self._enabled_provider())
+            except Exception:
+                enabled = False
+            latest = self._latest()
+            speaking = self._utterance_start is not None and self._utterance_closed_at is None
+            start, end = self._window(now)
+            window = self._window_snapshots(start, end) if speaking else ([latest] if latest else [])
+            leader, dwell = self._facing_dwell(window)
+            if leader is not None and dwell < FACING_MIN_DWELL:
+                leader = None
+
+            last_spoke: Dict[str, float] = {}
+            for entry in self._log:
+                if entry.speaker == "other" and entry.speaker_id:
+                    last_spoke[entry.speaker_id] = entry.at
+
+            players = []
+            for player in (latest.players if latest else []):
+                in_cone = (
+                    player.bearing_deg is not None and player.distance_m is not None
+                    and abs(player.bearing_deg) <= FACING_ANGLE_DEG
+                    and player.distance_m <= FACING_MAX_DISTANCE_M
+                )
+                spoke = last_spoke.get(player.speaker_id)
+                players.append({
+                    "speaker_id": player.speaker_id,
+                    "name": player.name,
+                    "distance_m": player.distance_m,
+                    "bearing_deg": player.bearing_deg,
+                    "facing_me_deg": player.facing_me_deg,
+                    "in_cone": in_cone,
+                    "looking_at_me": (
+                        player.facing_me_deg is not None and player.facing_me_deg <= FACING_ME_DEG
+                    ),
+                    "spoke_ago_s": None if spoke is None else round(now - spoke, 1),
+                })
+
+            live = self.infer_addressee("", now) if self.is_active(now) else None
+            last = None
+            if self._last_inference is not None:
+                last = dict(self._last_inference)
+                last["ago_s"] = round(now - last.pop("at"), 1)
+
+            recent = []
+            for entry in list(self._log)[-4:]:
+                recent.append({
+                    "speaker": "me" if entry.speaker == "me" else (entry.name or "someone"),
+                    "to": entry.addressee if entry.speaker == "me" else ("me" if entry.to_me else None),
+                    "text": entry.text,
+                    "ago_s": round(now - entry.at, 1),
+                })
+
+            return {
+                "enabled": enabled,
+                "active": self.is_active(now),
+                "connected": self._active,
+                "scene_age_s": round(now - self._last_scene_at, 1) if self._last_scene_at else None,
+                "gaze_valid": bool(latest and latest.gaze_valid),
+                "pose": dict(self._pose),
+                "speaking": speaking,
+                "facing": {
+                    "name": leader.name if leader else None,
+                    "speaker_id": leader.speaker_id if leader else None,
+                    "dwell": round(dwell, 2),
+                },
+                "players": players,
+                "live": live.as_dict() if live is not None else None,
+                "last": last,
+                "recent": recent,
+                "thresholds": {
+                    "facing_angle_deg": FACING_ANGLE_DEG,
+                    "facing_max_distance_m": FACING_MAX_DISTANCE_M,
+                    "nearby_radius_m": NEARBY_RADIUS_M,
+                    "conversation_radius_m": CONVERSATION_RADIUS_M,
+                },
             }
 
 

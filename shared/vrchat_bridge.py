@@ -66,6 +66,11 @@ class SceneState:
     active: bool = True
     gaze_valid: bool = False
     timestamp: float = 0.0
+    # Local player's world yaw (body/root), head yaw relative to the body and
+    # the resulting gaze yaw, in degrees; for diagnostics only.
+    local_yaw: Optional[float] = None
+    local_head_yaw: Optional[float] = None
+    local_gaze_yaw: Optional[float] = None
     type: MessageType = MessageType.SCENE_STATE
 
 @dataclass

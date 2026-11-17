@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Yakutan Scene Debug</title>
+    <style>
+        :root {
+            --bg: #1e1e24;
+            --surface: #2b2b36;
+            --primary: #4e8cff;
+            --text-main: #f0f0f5;
+            --text-muted: #9ba1b0;
+            --success: #4ea86e;
+            --warning: #e0a84a;
+            --danger: #d46359;
+            --border: #3d3d4e;
+        }
+
+        * { box-sizing: border-box; }
+
+        html, body {
+            margin: 0;
+            height: 100%;
+            overflow: hidden;
+        }
+
+        body {
+            padding: 6px 8px 8px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            font-size: 12px;
+            background: var(--bg);
+            color: var(--text-main);
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            user-select: none;
+        }
+
+        .bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            height: 18px;
+            flex-shrink: 0;
+        }
+
+        .title {
+            font-weight: 600;
+            font-size: 12px;
+        }
+
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 0 7px;
+            height: 16px;
+            border-radius: 8px;
+            background: var(--surface);
+            color: var(--text-muted);
+            font-size: 11px;
+            white-space: nowrap;
+        }
+
+        .pill::before {
+            content: "";
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: currentColor;
+        }
+
+        .pill.ok { color: var(--success); }
+        .pill.warn { color: var(--warning); }
+        .pill.off { color: var(--text-muted); }
+
+        .spacer { flex: 1; }
+
+        .close {
+            border: none;
+            background: transparent;
+            color: var(--text-muted);
+            font-size: 15px;
+            line-height: 1;
+            cursor: pointer;
+            padding: 0 2px;
+        }
+
+        .close:hover { color: var(--text-main); }
+
+        .body {
+            flex: 1;
+            min-height: 0;
+            display: grid;
+            grid-template-columns: auto 1fr;
+            gap: 10px;
+        }
+
+        .radar {
+            height: 100%;
+            aspect-ratio: 1;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+        }
+
+        .info {
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            overflow: hidden;
+        }
+
+        .row {
+            display: grid;
+            grid-template-columns: 48px 1fr;
+            gap: 6px;
+            align-items: baseline;
+            min-width: 0;
+        }
+
+        .key {
+            color: var(--text-muted);
+            font-size: 11px;
+        }
+
+        .val {
+            min-width: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .sub {
+            color: var(--text-muted);
+            font-size: 11px;
+        }
+
+        .reason {
+            grid-column: 2;
+            color: var(--text-muted);
+            font-size: 11px;
+            white-space: normal;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
+        .conf {
+            display: inline-block;
+            padding: 0 5px;
+            margin-left: 4px;
+            border-radius: 6px;
+            font-size: 10px;
+            line-height: 14px;
+            border: 1px solid var(--border);
+        }
+
+        .conf.high { color: var(--success); border-color: var(--success); }
+        .conf.medium { color: var(--warning); border-color: var(--warning); border-style: dashed; }
+
+        .speaking {
+            color: var(--danger);
+            font-size: 10px;
+            margin-left: 4px;
+        }
+
+        .recent {
+            margin-top: 2px;
+            padding-top: 4px;
+            border-top: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            gap: 1px;
+            font-size: 11px;
+            color: var(--text-muted);
+            min-width: 0;
+        }
+
+        .recent div {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .recent b {
+            color: var(--text-main);
+            font-weight: 500;
+        }
+
+        svg text {
+            font-family: inherit;
+            pointer-events: none;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="bar">
+        <span class="title">场景调试</span>
+        <span id="status" class="pill off">连接中</span>
+        <span id="speaking" class="speaking" hidden>● 说话中</span>
+        <span class="spacer"></span>
+        <button class="close" title="关闭" onclick="closeWindow()">×</button>
+    </div>
+    <div class="body">
+        <svg id="radar" class="radar" viewBox="-110 -110 220 220" aria-label="俯视图：视线方向朝上"></svg>
+        <div class="info">
+            <div class="row"><span class="key">朝向</span><span class="val" id="pose">—</span></div>
+            <div class="row"><span class="key">在看</span><span class="val" id="looking">—</span></div>
+            <div class="row"><span class="key">视线停留</span><span class="val" id="dwell">—</span></div>
+            <div class="row"><span class="key">实时判定</span><span class="val" id="live">—</span>
+                <span class="reason" id="live-reason"></span></div>
+            <div class="row"><span class="key">上次翻译</span><span class="val" id="last">—</span></div>
+            <div class="row"><span class="key">无朝向</span><span class="val sub" id="no-bearing">—</span></div>
+            <div class="recent" id="recent"></div>
+        </div>
+    </div>
+
+    <script>
+        const RADAR_RANGE_M = 8;         // outer ring
+        const RADAR_R = 100;              // svg units for RADAR_RANGE_M
+        const SCALE = RADAR_R / RADAR_RANGE_M;
+        const RECENT_SPEECH_S = 6;
+        const SVG_NS = 'http://www.w3.org/2000/svg';
+        const CONFIDENCE = { high: '高', medium: '中' };
+
+        function el(tag, attrs, text) {
+            const node = document.createElementNS(SVG_NS, tag);
+            for (const [key, value] of Object.entries(attrs || {})) node.setAttribute(key, value);
+            if (text !== undefined) node.textContent = text;
+            return node;
+        }
+
+        function polar(bearingDeg, distanceM) {
+            const r = Math.min(distanceM, RADAR_RANGE_M) * SCALE;
+            const rad = bearingDeg * Math.PI / 180;
+            return [Math.sin(rad) * r, -Math.cos(rad) * r];
+        }
+
+        function fmtDeg(value) {
+            if (value === null || value === undefined) return '—';
+            return `${Math.round(value)}°`;
+        }
+
+        function fmtSigned(value) {
+            if (value === null || value === undefined) return '—';
+            const rounded = Math.round(value);
+            return `${rounded > 0 ? '+' : rounded < 0 ? '−' : ''}${Math.abs(rounded)}°`;
+        }
+
+        function shortName(name) {
+            const text = name || '?';
+            return text.length > 10 ? `${text.slice(0, 9)}…` : text;
+        }
+
+        function addresseeHtml(addressee) {
+            if (!addressee) return '—';
+            const who = addressee.kind === 'group' ? '大家' : escapeHtml(addressee.name || '?');
+            const conf = addressee.confidence;
+            return `→ ${who}<span class="conf ${conf}">${CONFIDENCE[conf] || conf}</span>`;
+        }
+
+        function escapeHtml(text) {
+            return String(text ?? '').replace(/[&<>"']/g, (c) => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+            }[c]));
+        }
+
+        function drawRadar(data) {
+            const svg = document.getElementById('radar');
+            svg.replaceChildren();
+            const t = data.thresholds || {};
+            const coneDeg = t.facing_angle_deg ?? 30;
+            const coneR = (t.facing_max_distance_m ?? 4) * SCALE;
+
+            // Rings: facing reach and the conversation radius.
+            svg.append(el('circle', { cx: 0, cy: 0, r: RADAR_R, fill: 'none', stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+            svg.append(el('circle', { cx: 0, cy: 0, r: coneR, fill: 'none', stroke: 'var(--border)' }));
+            svg.append(el('text', { x: 3, y: -RADAR_R + 9, 'font-size': 8, fill: 'var(--text-muted)' }, `${RADAR_RANGE_M}m`));
+            svg.append(el('text', { x: 3, y: -coneR + 9, 'font-size': 8, fill: 'var(--text-muted)' }, `${t.facing_max_distance_m ?? 4}m`));
+
+            const gazeValid = data.gaze_valid;
+            if (gazeValid) {
+                const [lx, ly] = polar(-coneDeg, coneR / SCALE);
+                const [rx, ry] = polar(coneDeg, coneR / SCALE);
+                svg.append(el('path', {
+                    d: `M0 0 L${lx} ${ly} A${coneR} ${coneR} 0 0 1 ${rx} ${ry} Z`,
+                    fill: 'var(--primary)', 'fill-opacity': 0.16, stroke: 'var(--primary)', 'stroke-opacity': 0.5,
+                }));
+            }
+
+            // Body direction relative to the gaze (gaze is always up).
+            const pose = data.pose || {};
+            if (pose.local_yaw !== null && pose.local_yaw !== undefined
+                && pose.local_gaze_yaw !== null && pose.local_gaze_yaw !== undefined) {
+                const bodyAngle = pose.local_yaw - pose.local_gaze_yaw;
+                const [bx, by] = polar(bodyAngle, 3.4);
+                svg.append(el('line', {
+                    x1: 0, y1: 0, x2: bx, y2: by, stroke: 'var(--text-muted)',
+                    'stroke-width': 1.5, 'stroke-dasharray': '3 2', 'stroke-linecap': 'round',
+                }));
+                const [tx, ty] = polar(bodyAngle, 3.9);
+                svg.append(el('text', {
+                    x: tx, y: ty + 3, 'font-size': 8, 'text-anchor': 'middle', fill: 'var(--text-muted)',
+                }, '身体'));
+            }
+            svg.append(el('path', { d: 'M0 -8 L6 6 L0 3 L-6 6 Z', fill: 'var(--text-main)' }));
+
+            if (!gazeValid) {
+                svg.append(el('text', { x: 0, y: 30, 'font-size': 10, 'text-anchor': 'middle', fill: 'var(--text-muted)' }, '无朝向数据'));
+                return;
+            }
+
+            const liveId = data.live && data.live.kind === 'person' ? data.live.speaker_id : null;
+            const groupLive = data.live && data.live.kind === 'group';
+            for (const p of data.players || []) {
+                if (p.bearing_deg === null || p.distance_m === null) continue;
+                const [x, y] = polar(p.bearing_deg, p.distance_m);
+                const outside = p.distance_m > RADAR_RANGE_M;
+                const color = p.in_cone ? 'var(--primary)' : 'var(--text-muted)';
+                if (p.looking_at_me) {
+                    // Tick pointing toward us: this player looks at the local user.
+                    const len = Math.hypot(x, y) || 1;
+                    svg.append(el('line', {
+                        x1: x, y1: y, x2: x - x / len * 11, y2: y - y / len * 11,
+                        stroke: 'var(--warning)', 'stroke-width': 2, 'stroke-linecap': 'round',
+                    }));
+                }
+                if (p.speaker_id === liveId || (groupLive && p.distance_m <= (t.nearby_radius_m ?? 5))) {
+                    svg.append(el('circle', { cx: x, cy: y, r: 8.5, fill: 'none', stroke: 'var(--success)', 'stroke-width': 2 }));
+                }
+                svg.append(el('circle', {
+                    cx: x, cy: y, r: 5,
+                    fill: outside ? 'none' : color, stroke: color, 'stroke-width': outside ? 1.5 : 0,
+                }));
+                const recent = p.spoke_ago_s !== null && p.spoke_ago_s <= RECENT_SPEECH_S;
+                const anchorRight = x > 55;
+                svg.append(el('text', {
+                    x: anchorRight ? x - 8 : x + 8, y: y + 3, 'font-size': 9,
+                    'text-anchor': anchorRight ? 'end' : 'start',
+                    fill: recent ? 'var(--text-main)' : 'var(--text-muted)',
+                    'font-weight': recent ? 600 : 400,
+                }, shortName(p.name)));
+            }
+        }
+
+        function render(data) {
+            const status = document.getElementById('status');
+            if (!data.enabled) {
+                status.className = 'pill off';
+                status.textContent = '设置中已关闭';
+            } else if (data.active) {
+                status.className = 'pill ok';
+                status.textContent = `实时 · ${data.scene_age_s ?? 0}s`;
+            } else if (data.connected) {
+                status.className = 'pill warn';
+                status.textContent = `场景过期 · ${data.scene_age_s}s`;
+            } else {
+                status.className = 'pill warn';
+                status.textContent = '等待分玩家识别';
+            }
+
+            const pose = data.pose || {};
+            document.getElementById('pose').innerHTML =
+                `身体 ${fmtDeg(pose.local_yaw)} <span class="sub">·</span> 头 ${fmtSigned(pose.local_head_yaw)}`
+                + ` <span class="sub">·</span> 视线 <b>${fmtDeg(pose.local_gaze_yaw)}</b>`;
+
+            const inCone = (data.players || [])
+                .filter((p) => p.in_cone)
+                .sort((a, b) => Math.abs(a.bearing_deg) - Math.abs(b.bearing_deg));
+            document.getElementById('looking').innerHTML = inCone.length
+                ? inCone.map((p) => `${escapeHtml(shortName(p.name))} <span class="sub">${p.distance_m.toFixed(1)}m ${fmtSigned(p.bearing_deg)}</span>`).join('，')
+                : '—';
+            document.getElementById('speaking').hidden = !data.speaking;
+            const facing = data.facing || {};
+            const dwellText = facing.name
+                ? `${escapeHtml(shortName(facing.name))} <span class="sub">${Math.round(facing.dwell * 100)}%${data.speaking ? '（本句）' : '（当前）'}</span>`
+                : '—';
+            document.getElementById('dwell').innerHTML = dwellText;
+
+            document.getElementById('live').innerHTML = addresseeHtml(data.live);
+            document.getElementById('live-reason').textContent = data.live ? (data.live.reason || '') : '';
+
+            const last = data.last;
+            document.getElementById('last').innerHTML = last
+                ? `${addresseeHtml(last.addressee)} <span class="sub">${last.ago_s}s 前</span>`
+                : '—';
+
+            const withoutBearing = (data.players || []).filter((p) => p.bearing_deg === null);
+            document.getElementById('no-bearing').textContent = withoutBearing.length
+                ? withoutBearing.map((p) => `${shortName(p.name)} ${p.distance_m === null ? '' : p.distance_m.toFixed(1) + 'm'}`).join('，')
+                : '—';
+
+            const recent = document.getElementById('recent');
+            recent.replaceChildren(...(data.recent || []).slice().reverse().slice(0, 3).map((line) => {
+                const div = document.createElement('div');
+                const speaker = line.speaker === 'me' ? '我' : line.speaker;
+                const to = line.to === 'me' ? '我' : line.to === 'group' ? '大家' : line.to;
+                div.innerHTML = `<b>${escapeHtml(speaker)}${to ? '→' + escapeHtml(to) : ''}</b> ${escapeHtml(line.text)} <span>${line.ago_s}s</span>`;
+                return div;
+            }));
+
+            drawRadar(data);
+        }
+
+        async function poll() {
+            try {
+                const response = await fetch('/api/vrchat-scene/debug', { cache: 'no-store' });
+                render(await response.json());
+            } catch (error) {
+                const status = document.getElementById('status');
+                status.className = 'pill warn';
+                status.textContent = 'Yakutan 未运行';
+            } finally {
+                setTimeout(poll, 250);
+            }
+        }
+
+        async function closeWindow() {
+            if (window.pywebview && window.pywebview.api && window.pywebview.api.close_window) {
+                await window.pywebview.api.close_window();
+            } else {
+                window.close();
+            }
+        }
+
+        poll();
+    </script>
+</body>
+
+</html>

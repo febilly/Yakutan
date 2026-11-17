@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app_state import AppState
+
 from streaming_translation.api.base import BaseTranslationAPI
 from streaming_translation.core import context_aware
 from streaming_translation.core.context_aware import ContextAwareTranslator
@@ -200,19 +200,49 @@ def test_name_variants():
     assert "さくら" in name_variants("さくら・VR")
 
 
-def test_addressee_listener_feeds_the_panel(tracker, clock):
-    state = AppState()
-    tracker.set_addressee_listener(state.set_addressee)
-    scene = _scene(_player("usr_a", "Alice", 1.5, bearing=0))
+def test_debug_snapshot_reports_pose_gaze_and_inference(tracker, clock):
+    scene = _scene(
+        _player("usr_a", "Alice", 1.5, bearing=-5, facing_me=10),
+        _player("usr_b", "Bob", 3.0, bearing=100),
+        _player("usr_c", "Cara", 2.0),
+    )
+    scene.update(local_yaw=90.0, local_head_yaw=-20.0, local_gaze_yaw=110.0)
     tracker.update_scene(scene)
-    _speak(tracker, clock, "hi", scene=scene)
-    version, _ = state.subtitles_snapshot()
+    tracker.record_foreign({"source_text": "hey", "speaker_id": "usr_a", "speaker_name": "Alice",
+                            "distance_m": 1.5, "facing_me_deg": 10})
+    tracker.note_user_speech("h", is_final=False)
+    clock.advance(0.5)
+    tracker.update_scene(scene)
+
+    debug = tracker.debug_snapshot()
+    assert debug["active"] and debug["enabled"] and debug["speaking"]
+    assert debug["pose"] == {"local_yaw": 90.0, "local_head_yaw": -20.0, "local_gaze_yaw": 110.0}
+    alice, bob, cara = debug["players"]
+    assert alice["in_cone"] and alice["looking_at_me"] and alice["spoke_ago_s"] == 0.5
+    assert not bob["in_cone"] and cara["bearing_deg"] is None
+    assert debug["facing"]["name"] == "Alice" and debug["facing"]["dwell"] == 1.0
+    assert debug["live"]["name"] == "Alice" and debug["live"]["confidence"] == "high"
+    assert debug["last"] is None
+
     tracker.scene_for_translation("hi")
-    new_version, snapshot = state.subtitles_snapshot()
-    assert new_version > version
-    assert snapshot["addressee"] == {"kind": "person", "name": "Alice", "confidence": "high"}
+    clock.advance(1.0)
+    debug = tracker.debug_snapshot()
+    assert debug["last"]["addressee"]["name"] == "Alice" and debug["last"]["ago_s"] == 1.0
+    assert debug["recent"][-1]["speaker"] == "Alice" and debug["recent"][-1]["to"] == "me"
+
     tracker.update_scene(_scene(active=False))
-    assert state.subtitles_snapshot()[1]["addressee"] is None
+    debug = tracker.debug_snapshot()
+    assert not debug["active"] and debug["live"] is None and debug["pose"] == {}
+
+
+def test_scene_debug_routes():
+    from ui.app import app
+
+    client = app.test_client()
+    assert client.get("/scene-debug").status_code == 200
+    response = client.get("/api/vrchat-scene/debug")
+    assert response.status_code == 200
+    assert set(response.get_json()) >= {"active", "pose", "players", "live", "last", "recent"}
 
 
 # ----- only LLM backends see the scene -----
