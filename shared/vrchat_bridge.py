@@ -7,8 +7,8 @@ import logging
 import tempfile
 import atexit
 from enum import Enum
-from dataclasses import dataclass, asdict
-from typing import Optional, Tuple, Dict, Any, Union
+from dataclasses import dataclass, asdict, field
+from typing import Optional, Tuple, Dict, Any, List, Union
 
 DEFAULT_PORT_RANGE = range(17353, 17364)
 DISCOVERY_FILE_NAME = "vrchat_bridge_discovery.json"
@@ -18,6 +18,7 @@ class MessageType(str, Enum):
     FOREIGN_SPEECH = "FOREIGN_SPEECH"
     HEARTBEAT = "HEARTBEAT"
     OSC_STATE = "OSC_STATE"
+    SCENE_STATE = "SCENE_STATE"
 
 @dataclass
 class YakutanMessage:
@@ -27,9 +28,45 @@ class YakutanMessage:
 
 @dataclass
 class ForeignSpeech:
+    """A finished sentence spoken by someone other than the local user.
+
+    The speaker/geometry fields are only filled by per-player capture; older
+    peers ignore them. ``bearing_deg`` is the signed angle from the local
+    gaze to the speaker (0 = straight ahead), ``facing_me_deg`` the angle
+    between the speaker's gaze and the direction to the local player, and
+    ``timestamp`` is wall-clock ``time.time()`` when the sentence ended.
+    """
     source_text: str
     detected_language: Optional[str] = None
+    speaker_id: Optional[str] = None
+    speaker_name: Optional[str] = None
+    distance_m: Optional[float] = None
+    bearing_deg: Optional[float] = None
+    facing_me_deg: Optional[float] = None
+    timestamp: Optional[float] = None
     type: MessageType = MessageType.FOREIGN_SPEECH
+
+@dataclass
+class ScenePlayer:
+    speaker_id: str
+    name: Optional[str] = None
+    distance_m: Optional[float] = None
+    bearing_deg: Optional[float] = None
+    facing_me_deg: Optional[float] = None
+    speaking: bool = False
+
+@dataclass
+class SceneState:
+    """Players near the local user, sent while per-player capture runs.
+
+    ``active`` is False once capture stops, so the peer can drop the scene
+    immediately instead of waiting for it to go stale.
+    """
+    players: List[Dict[str, Any]] = field(default_factory=list)
+    active: bool = True
+    gaze_valid: bool = False
+    timestamp: float = 0.0
+    type: MessageType = MessageType.SCENE_STATE
 
 @dataclass
 class Heartbeat:
@@ -40,7 +77,7 @@ class OscState:
     enabled: bool = False
     type: MessageType = MessageType.OSC_STATE
 
-def serialize_message(message: Union[YakutanMessage, ForeignSpeech, Heartbeat, OscState]) -> str:
+def serialize_message(message: Union[YakutanMessage, ForeignSpeech, Heartbeat, OscState, SceneState]) -> str:
     data = asdict(message)
     if isinstance(data['type'], MessageType):
         data['type'] = data['type'].value
@@ -86,10 +123,15 @@ async def _dummy_client_handler(reader: asyncio.StreamReader, writer: asyncio.St
     """Placeholder client handler - actual handling is done by the caller."""
     pass
 
-async def start_bridge_server(host: str, port_range: range = DEFAULT_PORT_RANGE):
+async def start_bridge_server(
+    host: str,
+    port_range: range = DEFAULT_PORT_RANGE,
+    client_handler=None,
+):
+    handler = client_handler if client_handler is not None else _dummy_client_handler
     for port in port_range:
         try:
-            server = await asyncio.start_server(_dummy_client_handler, host, port)
+            server = await asyncio.start_server(handler, host, port)
             return server, port
         except OSError:
             continue
@@ -125,15 +167,20 @@ async def discover_peer(discovery_file: str, timeout: float = 30.0) -> Optional[
     except Exception:
         return None
 
-async def start_server_with_discovery(host: str, port_range: range = DEFAULT_PORT_RANGE, discovery_file: Optional[str] = None):
+async def start_server_with_discovery(
+    host: str,
+    port_range: range = DEFAULT_PORT_RANGE,
+    discovery_file: Optional[str] = None,
+    client_handler=None,
+):
     if discovery_file is None:
         discovery_file = get_discovery_path()
-        
-    server, port = await start_bridge_server(host, port_range)
+
+    server, port = await start_bridge_server(host, port_range, client_handler)
     _write_discovery_file(discovery_file, host, port)
-    
+
     atexit.register(_cleanup_discovery_file, discovery_file)
-    
+
     return server, port
 
 async def connect_bridge_client(host: str, port: int) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:

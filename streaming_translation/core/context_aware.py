@@ -31,6 +31,18 @@ def remove_translation_error_listener(
         _error_listeners.remove(listener)
 
 
+# 宿主程序可以注册一个 VRChat 场景提供器（见 vrchat_scene.SceneTracker），
+# 只有声明 SUPPORTS_SCENE_CONTEXT 的翻译 API（通用 LLM）才会收到场景信息。
+# 提供器需要实现 scene_for_translation(text) -> dict | None 和
+# record_own(source_text, translated_text)。
+_scene_provider = None
+
+
+def set_scene_provider(provider) -> None:
+    global _scene_provider
+    _scene_provider = provider
+
+
 def _notify_translation_error(translator: "ContextAwareTranslator", error_text: str) -> None:
     for listener in list(_error_listeners):
         try:
@@ -163,6 +175,34 @@ class ContextAwareTranslator:
                     speaker=speaker,
                 )
             )
+        if speaker == "me":
+            self._record_own_with_scene(src, tgt)
+
+    # ── VRChat scene context (LLM backends only) ──────────────────────
+
+    def _scene_for(self, text: str, target_language: str) -> Optional[dict]:
+        """Scene block for APIs that declare ``SUPPORTS_SCENE_CONTEXT``."""
+        provider = _scene_provider
+        if (
+            provider is None
+            or not self.context_aware
+            or not getattr(self.translation_api, "SUPPORTS_SCENE_CONTEXT", False)
+        ):
+            return None
+        try:
+            return provider.scene_for_translation(text)
+        except Exception:
+            logger.debug("scene provider failed", exc_info=True)
+            return None
+
+    def _record_own_with_scene(self, source_text: str, translated_text: str) -> None:
+        provider = _scene_provider
+        if provider is None or not getattr(self.translation_api, "SUPPORTS_SCENE_CONTEXT", False):
+            return
+        try:
+            provider.record_own(source_text, translated_text)
+        except Exception:
+            logger.debug("scene provider failed to record", exc_info=True)
 
     def translate(
         self,
@@ -201,6 +241,7 @@ class ContextAwareTranslator:
                             speaker="me",
                         )
                     )
+                self._record_own_with_scene(text, translated)
 
             if translated.startswith("[ERROR]"):
                 _notify_translation_error(self, translated)
@@ -223,7 +264,11 @@ class ContextAwareTranslator:
         if self.terminology_manager is not None:
             hints = self.terminology_manager.get_terminology_hints(text.strip(), target_language)
 
-        if self.context_aware and (len(self._contexts) > 0 or context_prefix or hints):
+        scene = self._scene_for(text, target_language)
+        if scene is not None:
+            kwargs["scene"] = scene
+
+        if self.context_aware and (len(self._contexts) > 0 or context_prefix or hints or scene):
             context_parts = []
             prefix = (context_prefix or "").strip()
             if prefix:

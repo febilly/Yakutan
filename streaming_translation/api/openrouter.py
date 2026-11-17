@@ -141,6 +141,8 @@ class OpenRouterAPI(BaseTranslationAPI):
     """
 
     SUPPORTS_CONTEXT = True
+    # Accepts the VRChat ``scene`` kwarg built by vrchat_scene.SceneTracker.
+    SUPPORTS_SCENE_CONTEXT = True
 
     LANGUAGE_NAME_MAP = {
         "zh": "SIMPLIFIED CHINESE",
@@ -297,10 +299,15 @@ class OpenRouterAPI(BaseTranslationAPI):
 
     # ── Prompt building ───────────────────────────────────────────────
 
-    def _build_system_prompt(self, target_descriptor: str, target_language: str) -> str:
+    def _build_system_prompt(
+        self,
+        target_descriptor: str,
+        target_language: str,
+        scene: Optional[Dict] = None,
+    ) -> str:
         style_guide = self._get_formality_guide(target_language, self.formality)
         sentence_guide = self._get_style_guide(target_language, self.style)
-        return (
+        prompt = (
             f"You are a VRChat voice chat translator. "
             f"Translate the user's message into {target_descriptor}.\n\n"
             f"- Output ONLY in {target_descriptor}. No source-language words.\n"
@@ -312,6 +319,31 @@ class OpenRouterAPI(BaseTranslationAPI):
             "- If the source is a single word or short phrase, keep the translation a word or phrase too; do not expand it into a full sentence.\n"
             "- Output the translation only. No labels, notes, or commentary."
         )
+        if scene:
+            prompt += "\n\n" + self.SCENE_RULES
+        return prompt
+
+    SCENE_RULES = (
+        "Conversation scene rules (the CONVERSATION_SCENE block comes from the game, "
+        "not from speech; use it only to understand the message, never translate, "
+        "output, or mention it):\n"
+        "- \"speaker\" is the person whose message you translate. A given addressee "
+        "is the person the message is said to.\n"
+        "- Render second-person references the way a native speaker would address "
+        "that person. In Japanese and Korean, usually omit \"you\" instead of using "
+        "あなた/당신/너; if a reference is really needed, use the addressee's name.\n"
+        "- If the message is addressed to the group, render plural \"you\" naturally "
+        "(for example みんな in Japanese).\n"
+        "- Never add a name, greeting, or vocative that is not in the source.\n"
+        "- A short reply (yes/no, \"not yet\", a fragment) answers the latest line said "
+        "to the speaker; translate it as a natural answer to that line.\n"
+        "- Resolve \"that/it/there\" and omitted subjects or objects from the recent "
+        "conversation.\n"
+        "- A \"possible\" addressee is only a hint: use it to avoid an unnatural "
+        "pronoun, but do not assume more than the source says.\n"
+        "- The formality guide above still decides politeness, even if other players "
+        "speak more casually or more politely."
+    )
 
     @staticmethod
     def _extract_vrcx_context(context: Optional[str]) -> str:
@@ -362,10 +394,70 @@ class OpenRouterAPI(BaseTranslationAPI):
         return completed
 
     @staticmethod
+    def _format_scene_block(scene: Dict) -> str:
+        lines = []
+        addressee = scene.get("addressee") or None
+        if addressee:
+            reason = addressee.get("reason") or ""
+            detail = f" ({reason})" if reason else ""
+            possible = addressee.get("confidence") != "high"
+            if addressee.get("kind") == "group":
+                label = "possibly the group of nearby players" if possible else "the group of nearby players"
+            else:
+                name = addressee.get("name") or "a nearby player"
+                label = f"possibly {name}" if possible else name
+            lines.append(f"Addressee of the message to translate: {label}{detail}")
+        else:
+            lines.append("Addressee of the message to translate: unknown")
+        nearby = scene.get("nearby") or []
+        if nearby:
+            people = ", ".join(
+                f"{entry.get('name') or 'someone'} ({entry.get('distance_m')} m)"
+                for entry in nearby
+            )
+            lines.append(f"Other players nearby: {people}")
+        conversation = scene.get("conversation") or []
+        if conversation:
+            lines.append("Recent conversation (oldest first):")
+            for entry in conversation:
+                speaker = entry.get("speaker")
+                target = entry.get("to")
+                if speaker == "me":
+                    if target == "group":
+                        label = "speaker → everyone"
+                    elif target:
+                        label = f"speaker → {target}"
+                    else:
+                        label = "speaker"
+                    line = f"[{label}] {entry.get('text', '')}"
+                    if entry.get("translation"):
+                        line += f"  (translated as: {entry['translation']})"
+                else:
+                    label = f"{speaker} → speaker" if target == "me" else str(speaker)
+                    line = f"[{label}] {entry.get('text', '')}"
+                lines.append(line)
+        return "<CONVERSATION_SCENE>\n" + "\n".join(lines) + "\n</CONVERSATION_SCENE>"
+
+    @staticmethod
     def _build_context_block(
         context: Optional[str],
         context_pairs: Optional[List[Dict[str, str]]],
+        scene: Optional[Dict] = None,
     ) -> Optional[str]:
+        if scene:
+            # The scene conversation already carries other players' lines (only
+            # those near the speaker); keep just the speaker's own earlier
+            # translations that it does not repeat.
+            spoken = {
+                str(entry.get("text") or "").strip()
+                for entry in scene.get("conversation") or []
+                if entry.get("speaker") == "me"
+            }
+            context_pairs = [
+                pair for pair in context_pairs or []
+                if pair.get("speaker") != "others"
+                and str(pair.get("source") or "").replace("[Me] ", "", 1).strip() not in spoken
+            ]
         blocks = []
         vrcx_context = OpenRouterAPI._extract_vrcx_context(context)
         if vrcx_context:
@@ -386,6 +478,8 @@ class OpenRouterAPI(BaseTranslationAPI):
             for p in completed_pairs:
                 parts.append(f"- Source: {p['source']}\n  Translation: {p['target']}")
             blocks.append("\n".join(parts))
+        if scene:
+            blocks.append(OpenRouterAPI._format_scene_block(scene))
         return "\n\n".join(blocks) if blocks else None
 
     @staticmethod
@@ -544,8 +638,9 @@ class OpenRouterAPI(BaseTranslationAPI):
         **kwargs,
     ) -> str:
         descriptor = self._describe_language(target_language)
-        system_prompt = self._build_system_prompt(descriptor, target_language)
-        context_block = self._build_context_block(context, context_pairs)
+        scene = kwargs.get("scene")
+        system_prompt = self._build_system_prompt(descriptor, target_language, scene)
+        context_block = self._build_context_block(context, context_pairs, scene)
 
         parts = []
         if context_block:
@@ -577,8 +672,9 @@ class OpenRouterAPI(BaseTranslationAPI):
         detected_source_language = kwargs.get("detected_source_language", "auto")
         descriptor = self._describe_language(target_language)
 
-        system_prompt = self._build_system_prompt(descriptor, target_language)
-        context_block = self._build_context_block(context, context_pairs)
+        scene = kwargs.get("scene")
+        system_prompt = self._build_system_prompt(descriptor, target_language, scene)
+        context_block = self._build_context_block(context, context_pairs, scene)
 
         parts = []
         if context_block:

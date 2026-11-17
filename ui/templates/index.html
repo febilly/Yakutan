@@ -329,6 +329,17 @@
                             </div>
                         </div>
 
+                        <div class="form-group" id="vrchat-scene-context-group" style="display: none;">
+                            <label class="switch-label">
+                                <span data-i18n="label.vrchatSceneContext">使用 VRChat 场景信息</span>
+                                <label class="switch">
+                                    <input type="checkbox" id="vrchat-scene-context" onchange="onSettingChange()" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </label>
+                            <small class="form-text" data-i18n="hint.vrchatSceneContext">配合 Realtime Subtitle 的分玩家识别：根据附近玩家的话和你的朝向判断你在对谁说话，让 LLM 译文的人称和指代更自然。玩家名会随翻译请求发给 LLM 服务。</small>
+                        </div>
+
                         <div class="subsection llm-settings-wrapper" id="llm-settings-wrapper" style="display: none;">
                             <div class="collapsible-header llm-settings-header"
                                 onclick="toggleCollapsible('llm-settings')">

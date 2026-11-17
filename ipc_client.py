@@ -15,6 +15,7 @@ from shared.vrchat_bridge import (
     get_discovery_path,
 )
 from app_state import get_smart_selector
+from vrchat_scene import get_scene_tracker
 
 logger = logging.getLogger(__name__)
 
@@ -126,12 +127,22 @@ class IPCClient:
                             logger.debug("[IPC] Injected foreign speech: %s", source_text)
                         except Exception as e:
                             logger.error("[IPC] Failed to add external speech: %s", e)
+                    if source_text and data.get("speaker_id"):
+                        try:
+                            get_scene_tracker().record_foreign(data)
+                        except Exception as e:
+                            logger.error("[IPC] Failed to record scene speech: %s", e)
                     if detected_language:
                         try:
                             get_smart_selector().record_language(detected_language)
                             logger.debug("[IPC] Recorded foreign language: %s", detected_language)
                         except Exception as e:
                             logger.error("[IPC] Failed to record foreign language: %s", e)
+                elif msg_type == MessageType.SCENE_STATE.value:
+                    try:
+                        get_scene_tracker().update_scene(data)
+                    except Exception as e:
+                        logger.error("[IPC] Failed to update VRChat scene: %s", e)
                 elif msg_type == MessageType.HEARTBEAT.value:
                     pass
                 elif msg_type == MessageType.OSC_STATE.value:
@@ -147,6 +158,10 @@ class IPCClient:
 
     async def _on_disconnect(self):
         await self._close_connection()
+        try:
+            get_scene_tracker().reset()
+        except Exception:
+            pass
         try:
             get_smart_selector().clear_history()
             logger.info("[IPC] Cleared smart target language history on disconnect")

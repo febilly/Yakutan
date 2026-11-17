@@ -85,6 +85,9 @@ class AppState:
             "translated": "",
             "reverse_translated": "",
             "ongoing": False,
+            # VRChat 场景推断出的说话对象（只在悬浮窗显示，不进 OSC 文本）：
+            # {"kind": "person"|"group", "name": str|None, "confidence": "high"|"medium"}
+            "addressee": None,
         }
         # 字幕版本号 + 条件变量：让 SSE 推送能在结果落地的那一刻被唤醒，
         # 不用靠定时轮询去"看看变了没"。版本号单调递增，订阅方拿着自己
@@ -121,6 +124,14 @@ class AppState:
             self.subtitles_state["translated"] = translated
             self.subtitles_state["reverse_translated"] = reverse_translated
             self.subtitles_state["ongoing"] = ongoing
+            self._subtitles_version += 1
+            self._subtitles_cv.notify_all()
+
+    def set_addressee(self, addressee: Optional[dict]) -> None:
+        with self._subtitles_cv:
+            if self.subtitles_state.get("addressee") == addressee:
+                return
+            self.subtitles_state["addressee"] = dict(addressee) if addressee else None
             self._subtitles_version += 1
             self._subtitles_cv.notify_all()
 

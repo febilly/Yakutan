@@ -85,6 +85,41 @@
             color: var(--text-muted);
         }
 
+        .trans-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+        }
+
+        .trans-row .text-line {
+            flex: 1 1 0%;
+            min-width: 0;
+        }
+
+        .addressee-tag {
+            flex-shrink: 0;
+            max-width: 40%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-size: 0.75rem;
+            line-height: 1.3;
+            padding: 0 6px;
+            border-radius: 9px;
+            border: 1px solid var(--border);
+            color: var(--text-main);
+        }
+
+        .addressee-tag.medium {
+            color: var(--text-muted);
+            border-style: dashed;
+        }
+
+        .addressee-tag.hidden {
+            display: none;
+        }
+
         /* Quick language switch buttons */
         .quick-lang-bar {
             display: flex;
@@ -242,8 +277,11 @@
             <div class="text-container">
                 <!-- 识别文本 -->
                 <div id="speech-text" class="text-line"></div>
-                <!-- 翻译文本 -->
-                <div id="trans-text" class="text-line"></div>
+                <!-- 翻译文本；左侧是 VRChat 场景推断出的说话对象（只显示在这里，不进 OSC） -->
+                <div class="trans-row">
+                    <span id="addressee-tag" class="addressee-tag hidden" title="根据 VRChat 中的朝向与对话推断的说话对象"></span>
+                    <div id="trans-text" class="text-line"></div>
+                </div>
                 <!-- 反向翻译文本 -->
                 <div id="reverse-trans-text" class="text-line hidden"></div>
             </div>
@@ -745,6 +783,9 @@
                 const elOrig = document.getElementById('speech-text');
                 const elTrans = document.getElementById('trans-text');
                 const elReverse = document.getElementById('reverse-trans-text');
+                renderAddresseeTag(subData.lifecycle
+                    ? (subData.lifecycle === 'running' ? subData.addressee : null)
+                    : subData.addressee);
 
                 // 优先用这份数据自带的运行状态：推送比状态轮询快，用轮询那份
                 // 会在刚启动时把推过来的字幕当成"没在跑"而清掉。
@@ -790,6 +831,22 @@
             } catch (err) {
                 console.error("Failed to apply subtitles:", err);
             }
+        }
+
+        function renderAddresseeTag(addressee) {
+            const tag = document.getElementById('addressee-tag');
+            if (!tag) return;
+            let label = '';
+            if (addressee && addressee.kind === 'group') {
+                label = '→ 大家';
+            } else if (addressee && addressee.name) {
+                label = `→ ${addressee.name}`;
+            }
+            const medium = !!label && addressee.confidence !== 'high';
+            if (medium) label += '?';
+            if (tag.textContent !== label) tag.textContent = label;
+            tag.classList.toggle('hidden', !label);
+            tag.classList.toggle('medium', medium);
         }
 
         async function toggleServiceLegacy() {

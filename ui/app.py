@@ -568,6 +568,7 @@ def get_config_dict():
             'llm_translation_style': _sanitize_llm_translation_style(
                 getattr(config, 'LLM_TRANSLATION_STYLE', DEFAULT_LLM_TRANSLATION_STYLE)
             ),
+            'vrchat_scene_context': bool(getattr(config, 'VRCHAT_SCENE_CONTEXT_ENABLED', True)),
             'openai_compat_extra_body_json': getattr(
                 config,
                 'OPENAI_COMPAT_EXTRA_BODY_JSON',
@@ -731,6 +732,8 @@ def update_config(config_data):
                 config.LLM_BASE_URL = (trans['llm_base_url'] or '').strip()
             if 'llm_model' in trans:
                 config.LLM_MODEL = (trans['llm_model'] or '').strip()
+            if 'vrchat_scene_context' in trans:
+                config.VRCHAT_SCENE_CONTEXT_ENABLED = bool(trans['vrchat_scene_context'])
             if 'llm_translation_formality' in trans:
                 config.LLM_TRANSLATION_FORMALITY = _sanitize_llm_translation_formality(
                     trans['llm_translation_formality']

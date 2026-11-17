@@ -1871,6 +1871,8 @@ function updateLLMSettingsVisibility(apiType = null, expandPanel = false) {
     toneGrid.style.display = shouldShow ? 'grid' : 'none';
     formalityGroup.style.display = shouldShow ? 'block' : 'none';
     styleGroup.style.display = shouldShow ? 'block' : 'none';
+    const sceneGroup = document.getElementById('vrchat-scene-context-group');
+    if (sceneGroup) sceneGroup.style.display = shouldShow ? 'block' : 'none';
 
     if (shouldShow && expandPanel) {
         ensureCollapsibleExpanded('llm-settings');
@@ -3113,6 +3115,7 @@ function loadConfigFromLocalStorage() {
                     sanitizeLLMTranslationFormality(config.translation.llm_translation_formality);
                 document.getElementById('llm-translation-style').value =
                     sanitizeLLMTranslationStyle(config.translation.llm_translation_style);
+                document.getElementById('vrchat-scene-context').checked = config.translation.vrchat_scene_context !== false;
                 setLLMParallelFastestModeSelect(
                     resolveLLMParallelFastestModeFromStoredTranslation(config.translation)
                 );
@@ -3323,6 +3326,7 @@ function loadDefaultConfig() {
     document.getElementById('llm-model').value = SIMPLE_MODE_LLM_TEMPLATE_NAME;
     document.getElementById('llm-translation-formality').value = DEFAULT_LLM_TRANSLATION_FORMALITY;
     document.getElementById('llm-translation-style').value = DEFAULT_LLM_TRANSLATION_STYLE;
+    document.getElementById('vrchat-scene-context').checked = true;
     document.getElementById('openai-compat-extra-body-json').value = SIMPLE_MODE_LLM_EXTRA_BODY_JSON;
 
     const showTag = document.getElementById('show-original-and-lang-tag');
@@ -3492,6 +3496,7 @@ function applyServerConfigPayload(config) {
         sanitizeLLMTranslationFormality(config.translation.llm_translation_formality);
     document.getElementById('llm-translation-style').value =
         sanitizeLLMTranslationStyle(config.translation.llm_translation_style);
+    document.getElementById('vrchat-scene-context').checked = config.translation.vrchat_scene_context !== false;
     setLLMParallelFastestModeSelect(
         resolveLLMParallelFastestModeFromStoredTranslation(config.translation),
     );
@@ -3716,6 +3721,7 @@ function saveConfigToLocalStorage() {
                     document.getElementById('llm-translation-style').value
                 ),
                 openai_compat_extra_body_json: openaiExtraBodyJson,
+                vrchat_scene_context: document.getElementById('vrchat-scene-context').checked,
                 llm_parallel_fastest_mode: getLLMParallelFastestModeSelect(),
                 hymt2_backend: (document.getElementById('local-inference-backend')?.value || 'local') === 'remote' ? 'api' : 'local',
                 hymt2_local_device: getDeviceSelectValue('hymt2-local-device'),
@@ -3970,6 +3976,7 @@ async function saveConfig(autoSave = false) {
                     document.getElementById('llm-translation-style').value
                 ),
                 openai_compat_extra_body_json: openaiExtraBodyJson,
+                vrchat_scene_context: document.getElementById('vrchat-scene-context').checked,
                 llm_parallel_fastest_mode: getLLMParallelFastestModeSelect(),
                 hymt2_backend: (document.getElementById('local-inference-backend')?.value || 'local') === 'remote' ? 'api' : 'local',
                 hymt2_local_device: getDeviceSelectValue('hymt2-local-device'),

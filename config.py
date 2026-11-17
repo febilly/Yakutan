@@ -332,6 +332,10 @@ LLM_TRANSLATION_MAX_RETRIES = 3
 # 默认保持接近当前偏口语、轻礼貌的风格
 LLM_TRANSLATION_FORMALITY = DEFAULT_LLM_TRANSLATION_FORMALITY
 
+# VRChat 场景信息（仅通用 LLM 翻译）：realtime-subtitle 分玩家识别时经 IPC 发来
+# 附近玩家、各自的话和朝向，用来判断用户在对谁说话、补全上下文。
+VRCHAT_SCENE_CONTEXT_ENABLED = True
+
 # LLM 句子风格
 # 可选: 'standard', 'light'
 LLM_TRANSLATION_STYLE = DEFAULT_LLM_TRANSLATION_STYLE
@@ -845,6 +849,7 @@ def get_default_ui_config() -> dict:
             'llm_model': DEFAULT_LLM_MODEL,
             'llm_translation_formality': DEFAULT_LLM_TRANSLATION_FORMALITY,
             'llm_translation_style': DEFAULT_LLM_TRANSLATION_STYLE,
+            'vrchat_scene_context': True,
             'openai_compat_extra_body_json': DEFAULT_LLM_EXTRA_BODY_JSON,
             'llm_parallel_fastest_mode': 'off',
             'hymt2_backend': 'api',

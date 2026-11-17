@@ -41,6 +41,8 @@ from speech_recognizers.recognizer_factory import (
 
 from osc_manager import osc_manager
 from ipc_client import IPCClient
+from vrchat_scene import get_scene_tracker
+from streaming_translation.core.context_aware import set_scene_provider
 
 # ---- 新模块 ----
 from app_state import AppState, get_state, set_state
@@ -419,6 +421,13 @@ async def main(
     state = AppState()
     set_state(state)
     emit_lifecycle('starting', False)
+
+    # VRChat 场景（分玩家识别时由 realtime-subtitle 经 IPC 发来）只喂给通用 LLM 翻译，
+    # 推断出的说话对象显示在悬浮窗里。
+    scene_tracker = get_scene_tracker()
+    scene_tracker.reset()
+    scene_tracker.set_addressee_listener(state.set_addressee)
+    set_scene_provider(scene_tracker)
 
     state.update_subtitles("", "", False)
     _sync_subtitles_to_module()

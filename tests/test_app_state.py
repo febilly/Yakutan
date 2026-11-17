@@ -25,6 +25,7 @@ class TestAppState:
             "translated": "",
             "reverse_translated": "",
             "ongoing": False,
+            "addressee": None,
         }
 
     def test_update_subtitles(self):

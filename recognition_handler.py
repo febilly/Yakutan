@@ -35,6 +35,7 @@ from streaming_translation import (
     translate_with_backend,
 )
 from vrcx_context_bridge import build_translation_context_prefix
+from vrchat_scene import get_scene_tracker
 
 logger = logging.getLogger(__name__)
 
@@ -1347,6 +1348,10 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         self._last_osc_typing_ongoing = is_ongoing
         if not text:
             return
+        try:
+            get_scene_tracker().note_user_speech(text, bool(event.is_final))
+        except Exception:
+            pass
         if event.is_final:
             asr_context = getattr(s, 'asr_context', None)
             if asr_context is not None:
