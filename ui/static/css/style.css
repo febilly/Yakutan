@@ -227,6 +227,9 @@ body.mode-simple #advanced-view {
 
 .message {
     position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
     padding: 0 35px 0 15px;
     border-radius: var(--radius-sm);
     font-size: 14px;
@@ -240,6 +243,36 @@ body.mode-simple #advanced-view {
     width: fit-content;
     max-width: 100%;
     margin: 0 auto;
+}
+
+.message-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    word-break: break-word;
+}
+
+.message-count {
+    flex: 0 0 auto;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background-color: rgba(127, 29, 29, 0.12);
+    color: inherit;
+    font-variant-numeric: tabular-nums;
+}
+
+.message.warning .message-count {
+    background-color: rgba(133, 77, 14, 0.14);
+}
+
+.message.success .message-count {
+    background-color: rgba(20, 83, 45, 0.12);
+}
+
+.message-count[hidden] {
+    display: none;
 }
 
 .message.success {

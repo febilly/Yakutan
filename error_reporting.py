@@ -23,6 +23,7 @@ __all__ = [
     "describe_exception",
     "describe_websocket_error",
     "classify_error",
+    "normalize_error_message",
     "asr_backend_key",
     "record_error",
     "get_last_error",
@@ -70,8 +71,57 @@ _MAX_RECORDS = 10
 _records: "OrderedDict[tuple, dict]" = OrderedDict()
 _seq = 0
 
-# 去重时忽略 request id 之类每次都不一样的串
-_VOLATILE_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+# 去重时忽略 request id、trace id、时间戳、内存地址等每次都变化的片段
+_VOLATILE_PATTERNS = (
+    (re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I), "<id>"),
+    (
+        re.compile(
+            r"(['\"]?(?:x[-_])?(?:request|req|trace|log|session|task|call|event|generation|ray)[-_ ]?id['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9._-]+",
+            re.I,
+        ),
+        r"\1<id>",
+    ),
+    (
+        re.compile(
+            r"(['\"]?(?:x[-_]ratelimit[-_]reset|timestamp)['\"]?\s*[:=]\s*['\"]?)[0-9T:.\-Z+]+",
+            re.I,
+        ),
+        r"\1<ts>",
+    ),
+    (re.compile(r"\b(?:req|gen|chatcmpl|cmpl|resp|trace|call)[_-][A-Za-z0-9_-]{6,}\b", re.I), "<id>"),
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"), "<ts>"),
+    (re.compile(r"\b0x[0-9a-f]{6,}\b", re.I), "<addr>"),
+    (re.compile(r"\b(?=[0-9a-f]{16,}\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]+\b", re.I), "<id>"),
+    (re.compile(r"\b\d{13,}\b"), "<id>"),
+    (re.compile(r"\b\d+\.\d+\s*(?:ms|sec|secs|seconds|s)\b", re.I), "<duration>"),
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def normalize_error_message(text: str) -> str:
+    """去掉每次请求都会变化的 ID/时间戳/耗时，用于判断两条报错是否本质相同。"""
+    normalized = str(text or "")
+    for pattern, repl in _VOLATILE_PATTERNS:
+        normalized = pattern.sub(repl, normalized)
+    return _WHITESPACE_RE.sub(" ", normalized).strip()
+
+
+def _source_group(source: str) -> str:
+    """按网页端展示分组归并来源：translation 单独一组，其余服务/识别链路归为 service。"""
+    return "translation" if str(source) == "translation" else "service"
+
+
+def _build_fingerprint(
+    source_group: str,
+    key: Optional[str],
+    key_detail: Optional[str],
+    hint: Optional[str],
+    normalized_message: str,
+) -> str:
+    key_part = f"{key}:{key_detail}" if key and key_detail else (key or "")
+    if hint:
+        return f"{source_group}|{key_part}|hint:{hint}"
+    return f"{source_group}|{key_part}|msg:{normalized_message}"
 
 
 def describe_exception(error: Any, _depth: int = 0) -> str:
@@ -247,11 +297,14 @@ def record_error(
         key_detail = None
     now = time.time()
 
-    # 能归类的错误按"来源 + Key + 类别"去重，归不了类的按原文（去掉 request id）去重
+    # 能归类的错误按"来源分组 + Key + 类别"去重，归不了类的按归一化原文去重
+    source_group = _source_group(source)
+    normalized_message = normalize_error_message(message)
     if hint:
-        dedupe_key = (str(source), key, hint)
+        dedupe_key = (source_group, key, key_detail, hint)
     else:
-        dedupe_key = (str(source), key, _VOLATILE_ID_RE.sub("<id>", message))
+        dedupe_key = (source_group, key, key_detail, normalized_message)
+    fingerprint = _build_fingerprint(source_group, key, key_detail, hint, normalized_message)
 
     with _lock:
         existing = _records.get(dedupe_key)
@@ -271,6 +324,7 @@ def record_error(
             "hint": hint,
             "key": key,
             "key_detail": key_detail,
+            "fingerprint": fingerprint,
             "count": 1,
             "at_ms": int(now * 1000),
             "last_at": now,

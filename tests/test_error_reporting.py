@@ -248,6 +248,59 @@ class TestKeyAttribution:
         first = record_error("translation", "翻译失败（LLM）: weird (request_id: 7e34b366-2424-409c-bbd4-706794330111)")
         second = record_error("translation", "翻译失败（LLM）: weird (request_id: 11111111-2424-409c-bbd4-706794330111)")
         assert first["id"] == second["id"]
+        assert first["fingerprint"] == second["fingerprint"]
+
+    @pytest.mark.parametrize(
+        "msg_a, msg_b",
+        [
+            (
+                "Error code: 500 - {'request_id': 'req_0192837465abcdef'}",
+                "Error code: 500 - {'request_id': 'req_fedcba5647382910'}",
+            ),
+            (
+                "Error code: 502 - Cloudflare Ray ID: 8f1234567890abcd",
+                "Error code: 502 - Cloudflare Ray ID: 9a9876543210fedc",
+            ),
+            (
+                "Error code: 429 - {'X-RateLimit-Reset': '1733164800000', 'timestamp': '2026-12-03T01:30:10.123Z'}",
+                "Error code: 429 - {'X-RateLimit-Reset': '1733164860000', 'timestamp': '2026-12-03T01:31:15.456Z'}",
+            ),
+            (
+                "Doubao failed x-tt-logid=202612030130100102030405060708 after 5.12s",
+                "Doubao failed x-tt-logid=2026120301311599999999999999 after 6.45s",
+            ),
+        ],
+    )
+    def test_non_uuid_volatile_tokens_do_not_defeat_dedupe(self, msg_a, msg_b):
+        first = record_error("translation", msg_a)
+        second = record_error("translation", msg_b)
+        assert first["id"] == second["id"]
+        assert first["fingerprint"] == second["fingerprint"]
+        assert second["count"] == 2
+
+    def test_service_and_recognizer_same_error_share_record(self):
+        first = record_error("recognizer", ConnectionError("握手失败 HTTP 401: InvalidApiKey"), key="dashscope")
+        second = record_error("service", ConnectionError("握手失败 HTTP 401: InvalidApiKey"), key="dashscope")
+        assert first["id"] == second["id"]
+        assert first["fingerprint"] == second["fingerprint"]
+        assert second["count"] == 2
+
+    def test_distinct_http_errors_stay_separate(self):
+        first = record_error("translation", "Error code: 429 - rate limit")
+        second = record_error("translation", "Error code: 502 - bad gateway")
+        assert first["id"] != second["id"]
+        assert first["fingerprint"] != second["fingerprint"]
+
+    def test_same_error_after_window_keeps_same_fingerprint(self, monkeypatch):
+        import error_reporting
+
+        now = [1000.0]
+        monkeypatch.setattr(error_reporting.time, "time", lambda: now[0])
+        first = record_error("translation", "Error code: 500 - internal error (request_id: req_aaaaaaaa)")
+        now[0] += error_reporting._DEDUPE_WINDOW_SECONDS + 5.0
+        second = record_error("translation", "Error code: 500 - internal error (request_id: req_bbbbbbbb)")
+        assert second["id"] != first["id"]
+        assert second["fingerprint"] == first["fingerprint"]
 
 
 class _FakeFailingAPI:

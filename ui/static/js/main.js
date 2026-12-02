@@ -4217,6 +4217,20 @@ function saveSeenErrorKeys(keys) {
     }
 }
 
+function getServiceErrorMergeKey(error) {
+    if (error && error.fingerprint) {
+        return String(error.fingerprint);
+    }
+    const sourceGroup = error?.source === 'translation' ? 'translation' : 'service';
+    const keyPart = error?.key
+        ? `${error.key}${error.key_detail ? `:${error.key_detail}` : ''}`
+        : '';
+    if (error?.hint) {
+        return `${sourceGroup}|${keyPart}|hint:${error.hint}`;
+    }
+    return `${sourceGroup}|${keyPart}|msg:${normalizeToastSignatureText(error?.message || '')}`;
+}
+
 function showServiceLastError(status, t) {
     const errors = Array.isArray(status?.recent_errors)
         ? status.recent_errors
@@ -4229,11 +4243,24 @@ function showServiceLastError(status, t) {
     for (const error of errors) {
         if (!error || !error.id) continue;
         const seenKey = `${status.backend_boot_ms || 0}:${error.id}`;
-        if (seenSet.has(seenKey)) continue;
+        const mergeKey = getServiceErrorMergeKey(error);
+        const text = buildServiceErrorText(error, t);
+        const count = Math.max(1, Number(error.count) || 1);
+
+        if (seenSet.has(seenKey)) {
+            const existing = findToastMessage('error', mergeKey);
+            if (existing) {
+                const prevForKey = existing._errorKeyCounts?.get(seenKey) || 0;
+                if (count > prevForKey) {
+                    showMessage(text, 'error', { mergeKey, errorKey: seenKey, count });
+                }
+            }
+            continue;
+        }
         seenSet.add(seenKey);
         seen.push(seenKey);
         changed = true;
-        showMessage(buildServiceErrorText(error, t), 'error');
+        showMessage(text, 'error', { mergeKey, errorKey: seenKey, count });
     }
     if (changed) {
         saveSeenErrorKeys(seen);
@@ -4754,6 +4781,63 @@ async function resetToDefaults() {
     }
 }
 
+const TOAST_VOLATILE_PATTERNS = [
+    [/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>'],
+    [/(['"]?(?:x[-_])?(?:request|req|trace|log|session|task|call|event|generation|ray)[-_ ]?id['"]?\s*[:=]\s*['"]?)[A-Za-z0-9._-]+/gi, '$1<id>'],
+    [/(['"]?(?:x[-_]ratelimit[-_]reset|timestamp)['"]?\s*[:=]\s*['"]?)[0-9T:.\-Z+]+/gi, '$1<ts>'],
+    [/\b(?:req|gen|chatcmpl|cmpl|resp|trace|call)[_-][A-Za-z0-9_-]{6,}\b/gi, '<id>'],
+    [/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<ts>'],
+    [/\b0x[0-9a-f]{6,}\b/gi, '<addr>'],
+    [/\b(?=[0-9a-f]{16,}\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]+\b/gi, '<id>'],
+    [/\b\d{13,}\b/g, '<id>'],
+    [/\b\d+\.\d+\s*(?:ms|sec|secs|seconds|s)\b/gi, '<duration>'],
+];
+
+function normalizeToastSignatureText(text) {
+    let normalized = String(text ?? '');
+    for (const [pattern, replacement] of TOAST_VOLATILE_PATTERNS) {
+        normalized = normalized.replace(pattern, replacement);
+    }
+    return normalized.replace(/\s+/g, ' ').trim();
+}
+
+function buildToastSignature(type, text, mergeKey) {
+    const key = mergeKey ? String(mergeKey) : normalizeToastSignatureText(text);
+    return `${type}\u0000${key}`;
+}
+
+function findToastMessage(type, mergeKey, text = '') {
+    const toastArea = document.getElementById('toast-area');
+    if (!toastArea) return null;
+    const signature = buildToastSignature(type, text, mergeKey);
+    return Array.from(toastArea.querySelectorAll('.message')).find(
+        (el) => el.dataset?.signature === signature,
+    ) || null;
+}
+
+function getToastRepeatCount(messageEl) {
+    let total = Number(messageEl?._directCount) || 0;
+    if (messageEl?._errorKeyCounts instanceof Map) {
+        for (const value of messageEl._errorKeyCounts.values()) {
+            total += Number(value) || 0;
+        }
+    }
+    return total;
+}
+
+function updateToastCountBadge(messageEl, trackCount) {
+    const countEl = messageEl?._countEl || messageEl?.querySelector?.('.message-count');
+    if (!countEl) return;
+    const total = getToastRepeatCount(messageEl);
+    if (trackCount && total > 1) {
+        countEl.textContent = `×${total}`;
+        countEl.hidden = false;
+    } else {
+        countEl.textContent = '';
+        countEl.hidden = true;
+    }
+}
+
 function dismissToastMessage(messageEl) {
     if (!messageEl) return;
     if (messageEl._replaceFlashTimer != null) {
@@ -4765,6 +4849,8 @@ function dismissToastMessage(messageEl) {
         messageEl._hideTimer = null;
     }
     delete messageEl.dataset.signature;
+    messageEl._directCount = 0;
+    messageEl._errorKeyCounts = null;
     messageEl.className = 'message';
     setTimeout(() => {
         if (messageEl.parentNode) {
@@ -4801,30 +4887,75 @@ function scheduleToastAutoHide(messageEl, type) {
     }
 }
 
-// 显示消息：不同消息可同时展示；相同消息刷新已有 toast，避免重复堆叠。
+// 显示消息：不同消息可同时展示；相同消息合并到已有 toast（error 同时累计次数），避免重复刷屏。
 // success 自动消失；warning/error 保留到用户关闭。
-function showMessage(text, type) {
+function showMessage(text, type, options = {}) {
     const toastArea = document.getElementById('toast-area');
-    if (!toastArea) return;
+    if (!toastArea) return null;
 
-    const signature = `${type}\u0000${text}`;
+    const mergeKey = options?.mergeKey || '';
+    const errorKey = options?.errorKey ? String(options.errorKey) : '';
+    const incomingCount = Math.max(1, Number(options?.count) || 1);
+    const trackCount = options?.trackCount !== undefined
+        ? Boolean(options.trackCount)
+        : type === 'error';
+
+    const signature = buildToastSignature(type, text, mergeKey);
     const existing = Array.from(toastArea.querySelectorAll('.message')).find(
-        (el) => el.dataset.signature === signature,
+        (el) => el.dataset?.signature === signature,
     );
     if (existing) {
+        const textEl = existing._textEl || existing.querySelector?.('.message-text');
+        const textChanged = Boolean(textEl && textEl.textContent !== text);
+        let countChanged = false;
+        if (errorKey) {
+            if (!(existing._errorKeyCounts instanceof Map)) {
+                existing._errorKeyCounts = new Map();
+            }
+            const prevForKey = existing._errorKeyCounts.get(errorKey) || 0;
+            if (incomingCount > prevForKey) {
+                existing._errorKeyCounts.set(errorKey, incomingCount);
+                countChanged = true;
+            }
+            if (!countChanged && !textChanged) {
+                return existing;
+            }
+        } else {
+            existing._directCount = (Number(existing._directCount) || 0) + incomingCount;
+            countChanged = true;
+        }
+        if (textEl) {
+            textEl.textContent = text;
+        }
+        updateToastCountBadge(existing, trackCount);
         flashToastMessage(existing);
         scheduleToastAutoHide(existing, type);
-        return;
+        return existing;
     }
 
     const messageEl = document.createElement('div');
     messageEl.className = 'message';
     messageEl.dataset.signature = signature;
+    messageEl._directCount = 0;
+    messageEl._errorKeyCounts = new Map();
+    if (errorKey) {
+        messageEl._errorKeyCounts.set(errorKey, incomingCount);
+    } else {
+        messageEl._directCount = incomingCount;
+    }
 
     const messageTextEl = document.createElement('span');
     messageTextEl.className = 'message-text';
     messageTextEl.textContent = text;
+    messageEl._textEl = messageTextEl;
     messageEl.appendChild(messageTextEl);
+
+    const countEl = document.createElement('span');
+    countEl.className = 'message-count';
+    countEl.hidden = true;
+    messageEl._countEl = countEl;
+    messageEl.appendChild(countEl);
+    updateToastCountBadge(messageEl, trackCount);
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -4837,6 +4968,7 @@ function showMessage(text, type) {
     messageEl.className = 'message ' + type;
     flashToastMessage(messageEl);
     scheduleToastAutoHide(messageEl, type);
+    return messageEl;
 }
 
 // 显示本地化消息（使用消息ID）
