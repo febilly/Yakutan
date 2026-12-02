@@ -533,6 +533,8 @@ class TestOpenRouterAPI:
         prompt = api._build_system_prompt("JAPANESE (ja)", "ja")
         assert "clearly polite and refined teineigo" in prompt
         assert "natural, stable, and neutral" in prompt
+        assert "standalone word or non-sentence fragment" in prompt
+        assert "です" in prompt
 
 
 # ── OpenRouterStreamingAPI ────────────────────────────────────────────

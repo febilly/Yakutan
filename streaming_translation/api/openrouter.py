@@ -316,7 +316,7 @@ class OpenRouterAPI(BaseTranslationAPI):
             f"- Formality guide: {style_guide}\n"
             f"- Sentence style guide: {sentence_guide}\n"
             "- For idioms/slang: translate the meaning naturally.\n"
-            "- If the source is a single word or short phrase, keep the translation a word or phrase too; do not expand it into a full sentence.\n"
+            "- If the source is only a standalone word or non-sentence fragment (not a complete sentence, statement, or request), keep it bare; do not turn it into a sentence or append copulas/politeness endings (such as です in Japanese or 이에요/예요 in Korean) even when the formality guide asks for polite speech.\n"
             "- Output the translation only. No labels, notes, or commentary."
         )
         if scene:
