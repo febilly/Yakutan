@@ -444,11 +444,11 @@ def select_backend(preferred_backend: str, valid_backends: set) -> str:
         str: 最终选定的后端名称
     """
     # 验证首选后端是否有效
-    if preferred_backend not in valid_backends:
-        preferred_backend = 'qwen'
+    if preferred_backend not in valid_backends or preferred_backend == 'qwen':
+        preferred_backend = config.DEFAULT_ASR_BACKEND
     
     # 检查首选后端是否可用
-    if is_backend_available(preferred_backend):
+    if preferred_backend in valid_backends and is_backend_available(preferred_backend):
         return preferred_backend
 
     if preferred_backend == 'dashscope' and getattr(config, 'USE_INTERNATIONAL_ENDPOINT', False):
@@ -456,7 +456,7 @@ def select_backend(preferred_backend: str, valid_backends: set) -> str:
     else:
         print(f'[ASR] 首选后端 {preferred_backend} 不可用，正在尝试自动回退...')
 
-    for candidate in ('qwen', 'qwen_audio3', 'dashscope', 'doubao_file', 'soniox', 'local'):
+    for candidate in (config.DEFAULT_ASR_BACKEND, 'dashscope', 'doubao_file', 'soniox', 'local'):
         if candidate == preferred_backend:
             continue
         if candidate not in valid_backends:

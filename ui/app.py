@@ -443,9 +443,11 @@ def _accelerator_window_warning_payload() -> dict:
 
 
 def _sanitize_preferred_backend(value: Optional[str]) -> str:
-    backend = (value or config.PREFERRED_ASR_BACKEND or 'qwen').strip() or 'qwen'
+    backend = (value or config.PREFERRED_ASR_BACKEND or '').strip()
+    if backend not in config.VALID_ASR_BACKENDS:
+        return config.DEFAULT_ASR_BACKEND
     if backend == 'local' and not is_local_inference_ui_enabled():
-        return 'qwen'
+        return config.DEFAULT_ASR_BACKEND
     return backend
 
 

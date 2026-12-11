@@ -113,6 +113,20 @@ def test_web_defaults_are_complete_deepseek_profile():
     assert translation["llm_parallel_fastest_mode"] == "off"
 
 
+def test_legacy_qwen_setting_migrates_to_qwen_audio3(monkeypatch):
+    from speech_recognizers import recognizer_factory
+    from ui import app as ui_app
+
+    assert config.PREFERRED_ASR_BACKEND == "qwen_audio3"
+    assert config.get_default_ui_config()["asr"]["preferred_backend"] == "qwen_audio3"
+    assert ui_app._sanitize_preferred_backend("qwen") == "qwen_audio3"
+    assert ui_app._sanitize_preferred_backend("soniox") == "soniox"
+
+    monkeypatch.setattr(recognizer_factory, "is_backend_available", lambda backend: backend != "soniox")
+    assert recognizer_factory.select_backend("qwen", config.VALID_ASR_BACKENDS) == "qwen_audio3"
+    assert recognizer_factory.select_backend("soniox", config.VALID_ASR_BACKENDS) == "qwen_audio3"
+
+
 def test_web_config_update_rolls_back_settings_and_credentials(monkeypatch):
     from ui import app as ui_app
 
