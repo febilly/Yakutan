@@ -567,15 +567,9 @@ async def main(
                         for entry in hot_words_manager.get_hot_words()
                         if entry.get('text')
                     ]
-                    local_engine = getattr(config, 'LOCAL_INFERENCE_ENGINE', 'sensevoice')
-                    if words and local_engine == 'qwen3-asr':
+                    if words:
                         corpus_text = "\n".join(words)
                         print(f'[热词] 已生成本地 Qwen3-ASR 语料文本，共 {len(words)} 条\n')
-                    elif words:
-                        print(
-                            f'[热词] 已加载 {len(words)} 条热词；当前本地引擎为 {local_engine}，'
-                            '仅 qwen3-asr 会使用语料注入\n'
-                        )
                     else:
                         print('[热词] 未加载到热词条目，跳过本地语料配置\n')
                 else:

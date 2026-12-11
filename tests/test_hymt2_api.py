@@ -1,4 +1,4 @@
-"""Tests for the Hy-MT2 WebSocket streaming translation backend."""
+"""Tests for the Hy-MT3 StreamRevise translation backend."""
 
 from __future__ import annotations
 
@@ -11,28 +11,8 @@ import pytest
 
 from streaming_translation.api.hymt2 import HyMT2API
 
-INIT_OK = {
-    "type": "init_ok",
-    "protocol_version": 1,
-    "direction": "ja->zh",
-    "model": "Hy-MT2-1.8B-context-revision-v3-GGUF-Q4_K_M",
-    "hypothesis_mode": "sentence_revision",
-    "source_token_join_mode": "verbatim",
-    "prompt_mode": "standard",
-}
-
-TRANSLATION_OK = {
-    "type": "translation",
-    "seq": 1,
-    "source_lang": "ja",
-    "target_lang": "zh",
-    "committed_text": "前半句，后半句。",
-    "committed_delta": "",
-    "buffer_text": "",
-    "covered_source_units": 8,
-    "stop_reason": "revision",
-    "final": False,
-}
+INIT_OK = {"type": "init_ok", "protocol_version": 2, "service": "text_translation"}
+TRANSLATION_OK = {"type": "translation", "text": "前半句，后半句。"}
 
 
 class FakeWS:
@@ -71,311 +51,64 @@ def _decoded(ws: FakeWS, index: int = -1) -> dict:
 
 
 def _make_api(url="ws://127.0.0.1:18765", **kwargs):
-    return HyMT2API(websocket_url=url, max_retries=0, **kwargs)
+    return HyMT2API(backend="api", websocket_url=url, max_retries=0, **kwargs)
 
 
-# ── Missing / empty address ───────────────────────────────────────────
-
-class TestMissingAddress:
-    def test_empty_url_returns_error(self):
-        api = HyMT2API(websocket_url="", max_retries=0)
-        result = api.translate("こんにちは", source_language="ja", target_language="zh")
-        assert result.startswith("[ERROR]")
-        assert "WebSocket" in result
-
-    def test_blank_url_returns_error(self):
-        api = HyMT2API(websocket_url="   ", max_retries=0)
-        result = api.translate("hello", source_language="en", target_language="zh")
-        assert result.startswith("[ERROR]")
+def test_missing_websocket_address_returns_error():
+    result = _make_api(url="  ").translate("こんにちは", "ja", "zh")
+    assert result.startswith("[ERROR]") and "WebSocket" in result
 
 
-# ── Init handshake ────────────────────────────────────────────────────
-
-class TestInitHandshake:
-    def test_init_sent_before_update(self):
-        ws = FakeWS(replies=[INIT_OK, TRANSLATION_OK])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            result = api.translate(
-                "こんにちは", source_language="ja", target_language="zh-CN",
-            )
-        assert result == "前半句，后半句。"
-        assert len(ws.sent) == 2
-        init = _decoded(ws, 0)
-        assert init["type"] == "init"
-        assert init["service"] == "hymt2"
-        assert init["protocol_version"] == 1
-        assert init["hypothesis_mode"] == "sentence_revision"
-        assert init["source_token_join_mode"] == "verbatim"
-        assert init["source_lang"] == "ja"
-
-    def test_incompatible_init_ok_errors(self):
-        bad = dict(INIT_OK, hypothesis_mode="append_only")
-        ws = FakeWS(replies=[bad])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            result = api.translate("hello", source_language="en", target_language="zh")
-        assert result.startswith("[ERROR]")
-        assert "incompatible" in result
-
-    def test_init_not_ok_errors(self):
-        ws = FakeWS(replies=[{"type": "error", "code": "update_required"}])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            result = api.translate("hello", source_language="en", target_language="zh")
-        assert result.startswith("[ERROR]")
-
-    def test_connect_failure_returns_error(self):
-        def boom(*args, **kwargs):
-            raise ConnectionError("refused")
-
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=boom):
-            api = _make_api()
-            result = api.translate("hello", source_language="en", target_language="zh")
-        assert result.startswith("[ERROR]")
-        assert "refused" in result
+def test_init_and_stateful_text_revisions():
+    ws = FakeWS(replies=[
+        INIT_OK, {"type": "translation", "text": "前半句，"},
+        TRANSLATION_OK, TRANSLATION_OK,
+    ])
+    with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
+        api = _make_api()
+        assert api.translate("前半は", "ja", "zh-TW", is_partial=True) == "前半句，"
+        assert api.translate("前半はこれです。", "ja", "zh-TW") == TRANSLATION_OK["text"]
+        api.translate("次の文です。", "ja", "zh-TW")
+    assert _decoded(ws, 0) == {"type": "init", "protocol_version": 2, "service": "text_translation"}
+    assert _decoded(ws, 1) == {
+        "type": "translate_text", "is_final": False, "source": "前半は", "target_lang": "zh-hant",
+        "previous_translation": "", "history": [],
+    }
+    assert _decoded(ws, 2)["previous_translation"] == "前半句，"
+    assert _decoded(ws, 2)["is_final"]
+    assert _decoded(ws, 3)["history"] == ["前半はこれです。"]
+    assert _decoded(ws, 3)["previous_translation"] == ""
 
 
-# ── Protocol payload / revision chain ─────────────────────────────────
-
-class TestRevisionChain:
-    def test_first_partial_has_no_previous_fields(self):
-        ws = FakeWS(replies=[INIT_OK, TRANSLATION_OK])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "前半句，",
-                source_language="ja",
-                target_language="zh",
-                is_partial=True,
-                detected_source_language="ja",
-            )
-        update = _decoded(ws, 1)
-        assert update["type"] == "update"
-        assert update["seq"] == 1
-        assert update["utterance_id"] == 0
-        assert update["is_final"] is False
-        assert update["source_lang"] == "ja"
-        assert update["source"] == "前半句，"
-        assert "previous_source" not in update
-        assert "previous_translation" not in update
-
-    def test_second_partial_carries_previous_chain_same_utterance(self):
-        replies = [
-            INIT_OK,
-            {**TRANSLATION_OK, "committed_text": "前半句，"},
-            {**TRANSLATION_OK, "committed_text": "前半句，后半句。"},
-        ]
-        ws = FakeWS(replies=replies)
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "前半句，",
-                source_language="ja",
-                target_language="zh",
-                is_partial=True,
-                detected_source_language="ja",
-            )
-            api.translate(
-                "前半句，后半句。",
-                source_language="ja",
-                target_language="zh",
-                is_partial=True,
-                detected_source_language="ja",
-            )
-        second = _decoded(ws, 2)
-        assert second["utterance_id"] == 0
-        assert second["previous_source"] == "前半句，"
-        assert second["previous_translation"] == "前半句，"
-
-    def test_final_closes_utterance_and_starts_new_one(self):
-        replies = [
-            INIT_OK,
-            {**TRANSLATION_OK, "committed_text": "前半句，后半句。", "final": True},
-            {**TRANSLATION_OK, "committed_text": "新しい文。"},
-        ]
-        ws = FakeWS(replies=replies)
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            first = api.translate(
-                "前半句，后半句。",
-                source_language="ja",
-                target_language="zh",
-                is_partial=False,  # 终译
-                detected_source_language="ja",
-            )
-            assert first == "前半句，后半句。"
-            api.translate(
-                "新しい文。",
-                source_language="ja",
-                target_language="zh",
-                is_partial=True,
-                detected_source_language="ja",
-            )
-        final_update = _decoded(ws, 1)
-        assert final_update["is_final"] is True
-        new_update = _decoded(ws, 2)
-        assert new_update["utterance_id"] == 1
-        assert "previous_source" not in new_update
-
-    def test_history_contains_completed_pairs(self):
-        replies = [
-            INIT_OK,
-            {**TRANSLATION_OK, "committed_text": "完了。", "final": True},
-            {**TRANSLATION_OK, "committed_text": "次。", "final": True},
-        ]
-        ws = FakeWS(replies=replies)
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "完了。", source_language="ja", target_language="zh",
-                is_partial=False, detected_source_language="ja",
-            )
-            api.translate(
-                "次。", source_language="ja", target_language="zh",
-                is_partial=False, detected_source_language="ja",
-            )
-        # 第二条 update 上报 history 应包含第一条完成句对
-        second = _decoded(ws, 2)
-        assert second["history"] == [["完了。", "完了。"]]
-
-    def test_context_pairs_used_as_history(self):
-        ws = FakeWS(replies=[INIT_OK, TRANSLATION_OK])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "こんにちは",
-                source_language="ja",
-                target_language="zh",
-                context_pairs=[
-                    {"source": "[Me] 昨日の会議", "target": "昨天的会议"},
-                    {"source": "[Others] 了解", "target": "明白"},
-                ],
-            )
-        update = _decoded(ws, 1)
-        assert update["history"] == [
-            ["昨日の会議", "昨天的会议"],
-            ["了解", "明白"],
-        ]
-
-    def test_wait_keeps_previous_text(self):
-        replies = [
-            INIT_OK,
-            {**TRANSLATION_OK, "committed_text": "前半句，"},
-            {
-                **TRANSLATION_OK,
-                "committed_text": "",
-                "buffer_text": "",
-                "stop_reason": "wait",
-            },
-        ]
-        ws = FakeWS(replies=replies)
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "前半句，", source_language="ja", target_language="zh",
-                is_partial=True, detected_source_language="ja",
-            )
-            kept = api.translate(
-                "前半句，後半。", source_language="ja", target_language="zh",
-                is_partial=True, detected_source_language="ja",
-            )
-        assert kept == "前半句，"
-
-
-# ── Language resolution ───────────────────────────────────────────────
-
-class TestLanguageResolution:
-    def test_detected_source_language_preferred(self):
-        ws = FakeWS(replies=[INIT_OK, TRANSLATION_OK])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "hello",
-                source_language="auto",
-                target_language="zh-cn",
-                detected_source_language="en-US",
-            )
-        init = _decoded(ws, 0)
-        update = _decoded(ws, 1)
-        assert init["source_lang"] == "en"
-        assert init["target_lang"] == "zh"
-        assert update["source_lang"] == "en"
-        assert update["target_lang"] == "zh"
-
-    def test_auto_source_falls_back_to_previous_known(self):
-        replies = [
-            INIT_OK,
-            {**TRANSLATION_OK, "committed_text": "初回"},
-            {**TRANSLATION_OK, "committed_text": "二回目"},
-        ]
-        ws = FakeWS(replies=replies)
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "初回", source_language="ja", target_language="zh",
-                detected_source_language="ja",
-            )
-            api.translate(
-                "二回目", source_language="auto", target_language="zh",
-            )
-        second = _decoded(ws, 2)
-        assert second["source_lang"] == "ja"  # 沿用上一句已知的具体语言码
-
-
-# ── Failure / reconnect ───────────────────────────────────────────────
-
-class TestFailureRecovery:
-    def test_server_error_message(self):
-        ws = FakeWS(replies=[INIT_OK, {"type": "error", "code": "update_required"}])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            result = api.translate("hello", source_language="en", target_language="zh")
-        assert result.startswith("[ERROR]")
-        assert "error" in result.lower()
-
-    def test_recv_timeout_closes_connection_then_reconnects(self):
-        ws1 = FakeWS(replies=[INIT_OK], recv_error=TimeoutError("boom"))
-        ws2 = FakeWS(replies=[INIT_OK, TRANSLATION_OK])
-        connections = iter([ws1, ws2])
-
-        def factory(*args, **kwargs):
-            return next(connections)
-
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=factory):
-            api = _make_api()
-            failed = api.translate("hello", source_language="en", target_language="zh")
-            assert failed.startswith("[ERROR]")
-            assert ws1.closed is True
-            # 下一次请求应重新建连并重新 init
-            ok = api.translate("hello", source_language="en", target_language="zh")
-            assert ok == "前半句，后半句。"
-            assert _decoded(ws2, 0)["type"] == "init"
-
-    def test_reset_session_clears_chain(self):
-        ws = FakeWS(replies=[
-            INIT_OK,
-            TRANSLATION_OK,
-            {**TRANSLATION_OK, "committed_text": "新句。"},
+def test_explicit_history_is_source_only_without_speaker_label():
+    ws = FakeWS(replies=[INIT_OK, TRANSLATION_OK])
+    with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
+        _make_api().translate("Next", "en", "ja", context_pairs=[
+            {"source": "[Others] First", "target": ""},
+            {"source": "[Me] Second", "target": "二番目"},
         ])
-        with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
-            api = _make_api()
-            api.translate(
-                "前半句，", source_language="ja", target_language="zh",
-                is_partial=True, detected_source_language="ja",
-            )
-            api.reset_session()
-            api.translate(
-                "新句。", source_language="ja", target_language="zh",
-                is_partial=True, detected_source_language="ja",
-            )
-        # 重置后归属新句：utterance_id 回 0，且不带 previous 字段
-        new_update = _decoded(ws, 2)
-        assert new_update["utterance_id"] == 0
-        assert "previous_source" not in new_update
+    assert _decoded(ws)["history"] == ["First", "Second"]
 
 
-# ── Pipeline integration ──────────────────────────────────────────────
+def test_v1_endpoint_is_rejected_and_closed():
+    ws = FakeWS(replies=[dict(INIT_OK, protocol_version=1)])
+    with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=_conn(ws)):
+        assert _make_api().translate("hello", "en", "zh").startswith("[ERROR]")
+    assert ws.closed and len(ws.sent) == 1
+
+
+def test_server_error_and_reconnect_after_transport_failure():
+    first = FakeWS(replies=[INIT_OK, {"type": "error", "message": "test error"}])
+    second = FakeWS(replies=[INIT_OK, TRANSLATION_OK])
+    with patch("streaming_translation.api.hymt2._sync_ws_connect", side_effect=[first, second]):
+        api = _make_api()
+        assert "test error" in api.translate("hello", "en", "zh")
+        assert api.translate("hello", "en", "zh").startswith("[ERROR]")
+        assert first.closed
+        assert api.translate("hello", "en", "zh") == TRANSLATION_OK["text"]
+        api.close()
+    assert second.closed
+
 
 class TestPipelineIntegration:
     def test_reinit_builds_hymt2_api_with_url(self):
@@ -533,39 +266,23 @@ class TestLocalBackend:
         out2 = api.translate("Hello world", source_language="en", target_language="zh", is_partial=False)
         assert out2 == "你好世界"
         assert len(fake_engine.prompts) == 2
-        assert "Previous version of the current source:\nHello" in fake_engine.prompts[1]
-        assert "Previous translation of the current source:\n你好" in fake_engine.prompts[1]
+        assert "上一版译文：\n你好" in fake_engine.prompts[1]
 
-    def test_final_reuses_last_translation_when_source_unchanged(self):
-        api = HyMT2API(backend="local")
-
+    def test_final_runs_streamrevise_completion_even_when_source_is_unchanged(self):
         class FakeLocalEngine:
             def __init__(self):
-                self.calls = 0
-            def generate(self, prompt, max_tokens=128, draft=None, **kwargs):
-                self.calls += 1
-                return f"译文{self.calls}", [self.calls]
+                self.calls = []
 
-        fake_engine = FakeLocalEngine()
-        api._local_engine = fake_engine
+            def generate(self, prompt, **kwargs):
+                self.calls.append(prompt)
+                return f"译文{len(self.calls)}", [1]
 
-        out1 = api.translate("Hi", source_language="en", target_language="zh", is_partial=True)
-        assert out1 == "译文1"
-        assert fake_engine.calls == 1
-
-        # 终句原文与上次中间一致 → 复用上次译文，不再推理
-        out2 = api.translate("Hi", source_language="en", target_language="zh", is_partial=False)
-        assert out2 == "译文1"
-        assert fake_engine.calls == 1
-        # 修订链按终句方式收尾
-        assert api._last_final is True
-        assert api._prev_source is None
-        assert api._history[-1] == ["Hi", "译文1"]
-
-        # 下一句正常触发推理
-        out3 = api.translate("Hi there", source_language="en", target_language="zh", is_partial=False)
-        assert out3 == "译文2"
-        assert fake_engine.calls == 2
+        api = HyMT2API(backend="local")
+        api._local_engine = engine = FakeLocalEngine()
+        assert api.translate("Hi", "en", "zh", is_partial=True) == "译文1"
+        assert api.translate("Hi", "en", "zh") == "译文2"
+        assert "状态：本句结束" in engine.calls[-1]
+        assert api._history[-1] == ["Hi", "译文2"]
 
     def test_final_not_reused_when_source_or_language_changes(self):
         class FakeLocalEngine:
@@ -592,22 +309,6 @@ class TestLocalBackend:
         out2 = api2.translate("Hi", source_language="ja", target_language="zh", is_partial=False)
         assert out2 == "ok"
         assert fake_engine2.calls == 2
-
-    def test_final_reuse_skips_ws_request_when_source_unchanged(self):
-        api = _make_api()
-        with patch("streaming_translation.api.hymt2._sync_ws_connect") as connect:
-            # 模拟已发送过同一原文的中间结果（链处于 partial 之后状态）
-            api._sent_any = True
-            api._last_final = False
-            api._prev_source = "こんにちは"
-            api._prev_translation = "你好"
-            api._last_source_lang = "ja"
-            api._last_target_lang = "zh"
-            out = api.translate("こんにちは", source_language="ja", target_language="zh", is_partial=False)
-        assert out == "你好"
-        connect.assert_not_called()
-        assert api._last_final is True
-        assert api._history[-1] == ["こんにちは", "你好"]
 
     def test_model_manager_hymt2_helpers(self):
         from local_inference.model_manager import (

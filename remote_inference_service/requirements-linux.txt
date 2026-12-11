@@ -1,5 +1,5 @@
 numpy>=1.24.0
-# Qwen3-ASR uses native llama.cpp; ONNX is only needed by CPU SenseVoice/Silero.
+# Qwen3-ASR uses native llama.cpp; ONNX is only needed by CPU Silero.
 onnxruntime>=1.19.0
 kaldi_native_fbank
 protobuf>=3.19.6

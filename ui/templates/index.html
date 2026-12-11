@@ -282,7 +282,7 @@
                                 <option value="google_web" data-i18n="api.googleWeb">Google Web（免费，备用，请注意网络连通性）</option>
                                 <option value="openrouter" data-i18n="api.openrouter" selected>LLM（自定义兼容接口）</option>
                                 <option value="openrouter_streaming_deepl_hybrid" data-i18n="api.openrouterStreamingDeeplHybrid">LLM 流式 + DeepL 终译（混合）</option>
-                                <option value="hymt2" data-i18n="api.hyMt2">Hy-MT2（WebSocket 流式修订翻译）</option>
+                                <option value="hymt2" data-i18n="api.hyMt2">Hy-MT3（流式修订翻译）</option>
                             </select>
                             <small id="translation-api-warning" class="form-text"
                                 style="color: #e74c3c; display: none;"></small>
@@ -293,7 +293,7 @@
 
                         <div class="form-group" id="hymt2-settings" style="display: none;">
                             <small class="form-text">
-                                <span data-i18n="hint.hymt2UsesUnifiedInference">Hy-MT2 跟随「本地模型」中的统一运行方式与服务器地址。</span>
+                                <span data-i18n="hint.hymt2UsesUnifiedInference">Hy-MT3 跟随「本地模型」中的统一运行方式与服务器地址。</span>
                                 <a href="#" onclick="focusLocalModelsCard(); return false;" data-i18n="link.manageInLocalModels">前往「本地模型」设置 →</a>
                             </small>
                         </div>
@@ -658,7 +658,7 @@
                                 <input type="text" id="local-inference-server-url" class="form-control"
                                     placeholder="ws://127.0.0.1:18775" autocomplete="off"
                                     onchange="onLocalInferenceSettingChange(this)" data-restart-required="true">
-                                <small class="form-text" data-i18n="hint.localInferenceServerUrl">SenseVoice、Qwen3-ASR 与 Hy-MT2 共用这个 WebSocket 地址。</small>
+                                <small class="form-text" data-i18n="hint.localInferenceServerUrl">Qwen3-ASR 和 Hy-MT3 通过同一个 v2 Opus WebSocket 服务运行。</small>
                             </div>
                         </div>
                         <!-- 语音识别模型 -->
@@ -666,19 +666,11 @@
                             <h3 class="subsection-title" style="margin-top: 0; font-size: 15px;" data-i18n="label.localInferenceModels">🎙️ 语音识别模型（ASR）</h3>
                             <div class="local-model-card">
                                 <div class="local-model-card-head">
-                                    <strong class="local-model-card-title" id="local-inference-engine-name" data-i18n="localInference.engine.sensevoiceName">SenseVoice Small</strong>
+                                    <strong class="local-model-card-title" id="local-inference-engine-name" data-i18n="localInference.engine.qwen3Name">Qwen3-ASR 1.7B</strong>
                                     <span id="local-inference-badge" class="local-model-badge" data-i18n="status.localModelChecking">检测中...</span>
                                 </div>
                                 <p class="local-model-desc" id="local-inference-engine-hint"></p>
                                 <div class="local-inference-grid">
-                                    <div class="form-group">
-                                        <label for="local-inference-engine" data-i18n="label.localInferenceEngine">本地识别引擎</label>
-                                        <select id="local-inference-engine" class="form-control" onchange="onLocalInferenceSettingChange(this)"
-                                            data-restart-required="true">
-                                            <option value="sensevoice" data-i18n="localInference.engine.sensevoice">SenseVoice Small（快速、CPU）</option>
-                                            <option value="qwen3-asr" data-i18n="localInference.engine.qwen3">Qwen3-ASR（准确、GPU）</option>
-                                        </select>
-                                    </div>
                                     <div class="form-group">
                                         <label for="local-inference-device" data-i18n="label.localDevice">运行位置</label>
                                         <select id="local-inference-device" class="form-control"
@@ -686,7 +678,7 @@
                                             <option value="auto" data-i18n="option.deviceAuto">自动（独显优先）</option>
                                             <option value="cpu" data-i18n="option.deviceCpu">CPU</option>
                                         </select>
-                                        <small class="form-text" id="local-inference-device-hint" data-i18n="hint.localInferenceDevice">仅对 Qwen3-ASR 生效；SenseVoice 固定在 CPU 上运行。</small>
+                                        <small class="form-text" id="local-inference-device-hint" data-i18n="hint.localInferenceDevice">选择本机 Qwen3-ASR 解码器的运行位置。</small>
                                     </div>
                                     <div class="form-group" id="local-encoder-device-group" style="display: none;">
                                         <label for="local-encoder-device" data-i18n="label.localEncoderDevice">音频编码器运行位置</label>
@@ -750,7 +742,7 @@
                             <h3 class="subsection-title" style="margin-top: 0; font-size: 15px;" data-i18n="label.localMtModels">🌐 机器翻译模型（MT）</h3>
                             <div class="local-model-card">
                                 <div class="local-model-card-head">
-                                    <strong class="local-model-card-title" data-i18n="localModels.hymt2Name">Hy-MT2 1.8B（流式修订翻译）</strong>
+                                    <strong class="local-model-card-title" data-i18n="localModels.hymt2Name">Hy-MT3 1.8B（流式修订翻译）</strong>
                                     <span id="local-hymt2-badge" class="local-model-badge" data-i18n="status.localModelChecking">检测中...</span>
                                 </div>
                                 <p class="local-model-desc" data-i18n="localModels.hymt2Desc">
@@ -765,15 +757,15 @@
                                             <option value="auto" data-i18n="option.deviceAuto">自动（独显优先）</option>
                                             <option value="cpu" data-i18n="option.deviceCpu">CPU</option>
                                         </select>
-                                        <small class="form-text" data-i18n="hint.hymt2LocalDevice">仅影响本地 Hy-MT2 模型；切换后下一次翻译会用新设置重新加载模型。</small>
+                                        <small class="form-text" data-i18n="hint.hymt2LocalDevice">仅影响本地 Hy-MT3 模型；切换后下一次翻译会用新设置重新加载模型。</small>
                                     </div>
                                 </div>
                                 <div id="local-hymt2-status-box" class="local-inference-status-box">
-                                    检测本地 Hy-MT2 模型状态...
+                                    检测本地 Hy-MT3 模型状态...
                                 </div>
                                 <div class="local-model-card-actions">
                                     <button type="button" class="btn btn-secondary" id="local-hymt2-download-btn"
-                                        onclick="downloadHymt2Model()" data-i18n="btn.downloadHymt2">一键下载本地 Hy-MT2 模型</button>
+                                        onclick="downloadHymt2Model()" data-i18n="btn.downloadHymt2">一键下载本地 Hy-MT3 模型</button>
                                 </div>
                             </div>
                         </div>

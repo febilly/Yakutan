@@ -129,10 +129,12 @@ def test_cleanup_only_known_obsolete_files_and_reports_locked_file(tmp_path, mon
     monkeypatch.setattr(mm, "MODELS_DIR", tmp_path)
     obsolete = tmp_path / mm.LEGACY_QWEN3_ASR_DIR_NAME / mm.LEGACY_QWEN3_ASR_FILES[0]
     old_runtime = tmp_path / mm.LEGACY_RUNTIME_DIR_NAME / "llama.dll"
+    old_mt = tmp_path / mm.LEGACY_HYMT2_DIR_NAME / mm.LEGACY_HYMT2_MODEL_FILE
+    old_asr = tmp_path / mm.SENSEVOICE_ONNX_DIR_NAME / mm.SENSEVOICE_ONNX_FILES[0]
     keep = [tmp_path / mm.QWEN3_ASR_DIR_NAME / "new.gguf", tmp_path / "hymt2/translation.gguf",
             tmp_path / "sensevoice-onnx/encoder.onnx", obsolete.parent / "user.txt",
-            old_runtime.parent / "llama-custom.dll"]
-    for path in [obsolete, old_runtime, *keep]:
+              old_runtime.parent / "llama-custom.dll", tmp_path / mm.HYMT3_DIR_NAME / mm.HYMT3_MODEL_FILE]
+    for path in [obsolete, old_runtime, old_mt, old_asr, *keep]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"kept")
     unlink = Path.unlink
@@ -141,9 +143,10 @@ def test_cleanup_only_known_obsolete_files_and_reports_locked_file(tmp_path, mon
             raise PermissionError("in use")
         return unlink(path, *args, **kwargs)
     monkeypatch.setattr(Path, "unlink", locked)
-    assert mm.remove_legacy_files() == {"removed_bytes": 4, "failed": ["llama.dll"]}
+    assert mm.remove_legacy_files() == {"removed_bytes": 12, "failed": ["llama.dll"]}
     assert all(path.is_file() for path in keep)
     assert old_runtime.is_file() and not obsolete.exists()
+    assert not old_asr.exists() and not old_mt.exists()
 
 
 def test_cleanup_api_requires_new_model_and_explicit_post(tmp_path):

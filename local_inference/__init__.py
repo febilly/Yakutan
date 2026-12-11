@@ -10,13 +10,13 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 LOCAL_INFERENCE_UI_ENV = "YAKUTAN_LOCAL_INFERENCE_UI"
 
-LOCAL_INFERENCE_ENGINES = ("sensevoice", "qwen3-asr")
+LOCAL_INFERENCE_ENGINES = ("qwen3-asr",)
 LOCAL_MT_ENGINES = ("hymt2",)
 
 LOCAL_INFERENCE_DISPLAY_NAMES: Dict[str, str] = {
     "sensevoice": "SenseVoice Small",
     "qwen3-asr": "Qwen3-ASR 1.7B",
-    "hymt2": "Hy-MT2 1.8B",
+    "hymt2": "Hy-MT3 1.8B",
 }
 
 # 缺任何一个都算引擎未就绪。只列真正 import 的库：模型下载已改为直接走 HTTP，

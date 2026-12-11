@@ -13,6 +13,7 @@ datas = [
     ('ui/templates', 'ui/templates'),
     ('ui/static', 'ui/static'),
     ('YAKUTAN_LOCAL_INFERENCE_BUILD', '.'),
+    ('libopus/LICENSE', 'libopus'),
 ]
 
 _pykakasi_spec = importlib.util.find_spec('pykakasi')
@@ -74,7 +75,7 @@ hiddenimports += collect_submodules('local_inference')
 a = Analysis(
     ['run_ui.py'],
     pathex=[],
-    binaries=[],
+    binaries=[('libopus/win64/opus.dll', '.')],
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

@@ -2,9 +2,6 @@
 
 import asyncio
 import ctypes
-import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,13 +9,12 @@ import pytest
 
 import config
 from local_inference.asr_qwen3 import Qwen3ASREngine
-from local_inference.hymt_prompt import source_was_cut, trained_history
+from local_inference.hymt_prompt import source_was_cut
 from local_inference.qwen_microbatch import QwenBatchInput, QwenMicroBatchEngine, _Sequence
 from local_inference.spec_decode import DraftTracker
 from streaming_translation.api.hymt2 import HyMT2API
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "remote_inference_service"))
-from remote_inference_service import server, server_windows
+from remote_inference_service.stream_session import HyMTBackend
 
 
 class RecordingEngine:
@@ -30,32 +26,27 @@ class RecordingEngine:
         return "译文", [1, 2, 3]
 
 
-def test_training_history_filters_missing_translations_before_limiting():
-    pairs = [[f"source{i}", f"target{i}"] for i in range(7)]
-    assert trained_history(pairs + [["orphan", ""], "source only"]) == pairs[-5:]
-    assert trained_history(pairs, 0) == []
-    assert trained_history([{"source": " hello ", "translation": " 你好 "}]) == [["hello", "你好"]]
-
-
-@pytest.mark.parametrize("module", [server, server_windows])
-def test_all_backends_render_the_exact_training_template(module):
-    pairs = [[f"old{i}", f"译{i}"] for i in range(7)]
-    payload = {"source_lang": "en", "target_lang": "zh", "history": pairs}
-    expected = (
-        "[Background Information]\nRecent utterances and their translations:\n"
-        "old2 → 译2\nold3 → 译3\nold4 → 译4\nold5 → 译5\nold6 → 译6\n\n"
-        "When the source meaning has not changed, preserve the still-correct prefix "
-        "of the previous translation whenever possible. When content is added or "
-        "corrected, accuracy and completeness take priority.\n\n"
-        "Please translate the following text from English into Chinese, taking the "
-        "provided background information into consideration.\n\n[Source Text]\nHello"
-    )
-    assert module._translation_prompt(payload, "Hello", 10) == expected
+def test_local_and_remote_share_exact_streamrevise_template():
+    history = [[f"old{i}", f"译{i}"] for i in range(7)]
     api = HyMT2API(backend="local")
     api._local_engine = engine = RecordingEngine()
-    api._history = pairs
+    api._history = history
     assert api.translate("Hello", "en", "zh", is_partial=True) == "译文"
-    assert engine.calls[0][0] == server.CHAT_PREFIX + expected + server.CHAT_SUFFIX
+
+    backend = HyMTBackend()
+    backend._engine = remote_engine = RecordingEngine()
+    assert asyncio.run(backend.translate("Hello", "zh", is_partial=True,
+                                        history=[row[0] for row in history],
+                                        previous_translation="")) == "译文"
+    expected = (
+        "<｜hy_begin▁of▁sentence｜><｜hy_User｜>【背景信息】\n"
+        "这是实时语音字幕翻译：结合上下文与上一版译文，尽量沿用仍然正确的前缀；"
+        "进行中可输出半句且不猜后文，本句结束时补全结尾。\n\n"
+        "前文上下文：\nold2\nold3\nold4\nold5\nold6\n\n状态：进行中\n\n"
+        "请结合背景信息将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释。"
+        "\n\n【待翻译文本】\nHello<｜hy_Assistant｜>"
+    )
+    assert engine.calls[0][0] == remote_engine.calls[0][0] == expected
 
 
 def test_cut_revision_drops_local_translation_and_speculative_draft():
@@ -64,48 +55,21 @@ def test_cut_revision_drops_local_translation_and_speculative_draft():
     api.translate("Hello world and another sentence.", "en", "zh", is_partial=True)
     api.translate("Hello", "en", "zh", is_partial=True)
     prompt, options = engine.calls[-1]
-    assert "Previous version" not in prompt and "Previous translation" not in prompt
+    assert "上一版译文：" not in prompt
     assert options["draft"] is None
-    # A normal extension still uses the newly established revision chain.
     api.translate("Hello again", "en", "zh", is_partial=True)
-    assert "Previous version of the current source:\nHello" in engine.calls[-1][0]
+    assert "上一版译文：\n译文" in engine.calls[-1][0]
     assert engine.calls[-1][1]["draft"] == [1, 2, 3]
 
 
 def test_cut_remote_revision_cannot_fall_back_to_stale_translation():
-    api = HyMT2API(backend="remote", websocket_url="ws://unused")
-    replies = iter([{"committed_text": "旧译文"}, {"committed_text": ""}])
+    api = HyMT2API(backend="api", websocket_url="ws://unused")
+    replies = iter([{"text": "旧译文"}, {"text": ""}])
     requests = []
     api._request = lambda payload: requests.append(payload) or next(replies)
     assert api.translate("Hello world and another sentence.", "en", "zh", is_partial=True) == "旧译文"
     assert api.translate("Hello", "en", "zh", is_partial=True) == ""
-    assert "previous_source" not in requests[-1]
-    assert "previous_translation" not in requests[-1]
-
-
-@pytest.mark.parametrize("module", [server, server_windows])
-def test_server_also_guards_cut_revisions_from_older_clients(module):
-    payload = {"type": "update", "source": "Hello", "previous_source": "Hello and another sentence.",
-               "previous_translation": "stale translation"}
-    sent, prompts = [], []
-
-    class WebSocket:
-        async def send(self, message):
-            sent.append(json.loads(message))
-
-        def __aiter__(self):
-            async def messages():
-                yield json.dumps(payload)
-            return messages()
-
-    class Backend:
-        async def complete(self, prompt, **kwargs):
-            prompts.append(prompt)
-            return ""
-
-    asyncio.run(module.handle_hymt2(WebSocket(), {}, Backend(), 10))
-    assert "Previous translation" not in prompts[0]
-    assert sent[-1]["committed_text"] == ""
+    assert requests[-1]["previous_translation"] == ""
 
 
 @pytest.mark.parametrize("update_context", [False, True])

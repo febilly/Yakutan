@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Unified launcher and health diagnosis for Yakutan Remote Inference Server on Windows.
 
-Hy-MT2 翻译由服务端进程内引擎直接加载 (local_asr_models/hymt2/*.gguf 存在时)，
-无需也不应再启动外部 llama-server —— 否则同一模型会被加载两份、双倍占用显存。
-外部 llama-server 仅作为内置引擎不可用时的手动回退 (见 run_hymt2_llama_server.bat)。
+Hy-MT3 defaults to in-process inference, with an optional llama-server backend.
 """
 
 from __future__ import annotations
@@ -48,28 +46,11 @@ SERVER_PY = PROJECT_ROOT / "remote_inference_service" / "server_windows.py"
 
 
 def check_models(models_dir: Path) -> dict[str, dict[str, Any]]:
-    from local_inference.model_manager import qwen3_required_paths, llama_runtime_required_paths
-    expected = {
-        "SenseVoice (ASR 极速语音识别)": [
-            models_dir / "sensevoice-onnx" / "am.mvn",
-            models_dir / "sensevoice-onnx" / "embedding.npy",
-            models_dir / "sensevoice-onnx" / "sense-voice-encoder-int8.onnx",
-            models_dir / "sensevoice-onnx" / "chn_jpn_yue_eng_ko_spectok.bpe.model",
-        ],
-        "Qwen3-ASR (高精度语音识别)": qwen3_required_paths(models_dir),
-        "Hy-MT2 (实时流式翻译)": list((models_dir / "hymt2").glob("*.gguf")),
-    }
-    result = {}
-    for name, paths in expected.items():
-        missing_paths = [p for p in paths if not p.is_file()]
-        if name.startswith("Hy-MT2") and not paths:
-            missing_paths = [models_dir / "hymt2" / "*.gguf"]
-        elif name.startswith("Hy-MT2"):
-            missing_paths.extend(p for p in llama_runtime_required_paths(models_dir) if not p.is_file())
-        result[name] = {
-            "ready": len(missing_paths) == 0,
-            "missing": [p.name for p in missing_paths],
-        }
+    from remote_inference_service.server import _model_status
+
+    status = _model_status(models_dir)
+    labels = {"qwen3-asr": "Qwen3-ASR", "hymt3-1.8b": "Hy-MT3 1.8B"}
+    result = {labels[key]: row for key, row in status.items()}
     return result
 
 
@@ -110,6 +91,10 @@ def run():
     parser.add_argument("--port", type=int, default=18775, help="WebSocket 端口 (默认 18775)")
     parser.add_argument("--auto-install", action="store_true", help="缺失依赖时自动安装")
     parser.add_argument("--check-only", action="store_true", help="仅执行环境诊断并退出")
+    parser.add_argument("--llama-url", default=os.getenv("YAKUTAN_HYMT3_LLAMA_URL", ""))
+    parser.add_argument("--auth-token", default=os.getenv("YAKUTAN_REMOTE_AUTH_TOKEN", ""))
+    parser.add_argument("--no-warmup", action="store_true")
+    parser.add_argument("--microbatch", action="store_true")
     args = parser.parse_args()
 
     print_banner()
@@ -158,16 +143,10 @@ def run():
         else:
             print(f"  - {RED}✕ 缺失{RESET}: {model_name} (缺少文件: {', '.join(info['missing'])})")
 
-    has_asr = model_statuses["SenseVoice (ASR 极速语音识别)"]["ready"] or model_statuses["Qwen3-ASR (高精度语音识别)"]["ready"]
-    if not has_asr:
-        print(f"\n{RED}[警告] 没有检测到任何可用的 ASR 语音识别模型！{RESET}")
-        print(f"请先打开 Yakutan 桌面客户端并在界面下载模型，或将模型拷贝至 {MODELS_ROOT}")
-
-    if model_statuses["Hy-MT2 (实时流式翻译)"]["ready"]:
-        print(f"  - {GREEN}✓{RESET} Hy-MT2 将由服务端进程内引擎加载 (无需外部 llama-server，不额外占用显存副本)")
-    else:
-        print(f"  - {YELLOW}! 提示{RESET}: 未检测到 Hy-MT2 模型；如需本地流式翻译，"
-              f"可运行 remote_inference_service/run_hymt2_llama_server.bat 启动外部回退后端")
+    if not model_statuses["Qwen3-ASR"]["ready"]:
+        print(f"{YELLOW}请在 Yakutan 下载 Qwen3-ASR，或将模型与运行时拷贝至 {MODELS_ROOT}{RESET}")
+    if not model_statuses["Hy-MT3 1.8B"]["ready"]:
+        print(f"{YELLOW}请在 Yakutan 下载 Hy-MT3，或通过 --llama-url 指定 Hy-MT3 llama-server。{RESET}")
 
     if args.check_only:
         print(f"\n{GREEN}诊断完成。{RESET}")
@@ -180,7 +159,10 @@ def run():
     for ip in get_local_ips():
         print(f"   ► {BOLD}{GREEN}ws://{ip}:{args.port}{RESET}")
     print(f"{YELLOW}[防火墙提醒] 若其他电脑无法连入，请运行「允许局域网访问(防火墙放行).bat」放行 TCP {args.port}。{RESET}")
-    print(f"{YELLOW}[安全提醒] 本服务无鉴权，请仅在可信局域网内开放，请勿直接暴露到公网。{RESET}")
+    if args.auth_token:
+        print("服务端已启用令牌鉴权。请在客户端地址后加 /s/<token>。")
+    else:
+        print(f"{YELLOW}服务端未配置令牌，仅供可信局域网使用。{RESET}")
 
     # 5. 进程管理与启动
     subprocesses: list[subprocess.Popen] = []
@@ -218,13 +200,19 @@ def run():
         "--port", str(args.port),
         "--runtime-root", str(PROJECT_ROOT),
         "--models-root", str(MODELS_ROOT),
+        "--llama-url", args.llama_url,
     ]
 
     print(f"{GREEN}================================================================{RESET}")
-    print(f"{BOLD}服务端已成功进入运行状态！随时按下 Ctrl+C 可安全停止服务。{RESET}")
+    print(f"{BOLD}正在启动服务端，等待模型预热和端口就绪。按 Ctrl+C 停止。{RESET}")
     print(f"{GREEN}================================================================{RESET}\n")
 
-    main_proc = subprocess.Popen(server_cmd)
+    if args.no_warmup:
+        server_cmd.append("--no-warmup")
+    if args.microbatch:
+        server_cmd.append("--microbatch")
+    child_env = {**os.environ, "YAKUTAN_REMOTE_AUTH_TOKEN": args.auth_token}
+    main_proc = subprocess.Popen(server_cmd, env=child_env)
     subprocesses.append(main_proc)
 
     exit_code = 0

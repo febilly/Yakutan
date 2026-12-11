@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Yakutan Hy-MT2 llama-server (Windows fallback backend)
+title Yakutan Hy-MT3 llama-server (Windows fallback backend)
 
 setlocal enabledelayedexpansion
 
@@ -9,25 +9,13 @@ set "PROJECT_ROOT=%CD%"
 set "PORT=18776"
 
 echo =======================================================
-echo          Yakutan Hy-MT2 llama-server 启动脚本
+echo          Yakutan Hy-MT3 llama-server 启动脚本
 echo =======================================================
 echo.
-echo [说明] 服务端 (server_windows.py) 已内置进程内 Hy-MT2 引擎，
-echo        检测到 local_asr_models\hymt2\*.gguf 时会自动使用，无需本脚本。
-echo        本脚本仅作为回退：当内置引擎不可用（如缺少 Vulkan 运行库）时，
-echo        由它在 127.0.0.1:18776 提供外部翻译后端。
-echo.
-
-:: 按通配符寻找 Hy-MT2 模型 (与 server_windows.py / launcher.py 的 *.gguf 探测保持一致)
-set "HYMT2_MODEL="
-for %%F in ("%PROJECT_ROOT%\local_asr_models\hymt2\*.gguf") do (
-    if not defined HYMT2_MODEL set "HYMT2_MODEL=%%~fF"
-)
-
-if not defined HYMT2_MODEL (
-    echo [错误] 未找到 Hy-MT2 模型文件:
-    echo        %PROJECT_ROOT%\local_asr_models\hymt2\*.gguf
-    echo 请先在 Yakutan 客户端中下载 Hy-MT2 模型，或手动放入该目录。
+echo 使用外部翻译时，将 --llama-url http://127.0.0.1:18776/completion 传给 start_server.bat。
+set "HYMT3_MODEL=%PROJECT_ROOT%\local_asr_models\hymt3-1.8b\Hy-MT3-1.8B-StreamRevise-Q4_K_M.gguf"
+if not exist "%HYMT3_MODEL%" (
+    echo [错误] 未找到 "%HYMT3_MODEL%"
     pause
     exit /b 1
 )
@@ -56,11 +44,11 @@ if "%LLAMA_SERVER%"=="" (
 )
 
 echo 使用 llama-server: %LLAMA_SERVER%
-echo 模型文件: %HYMT2_MODEL%
+echo 模型文件: %HYMT3_MODEL%
 echo 监听端口: %PORT% (仅 127.0.0.1，无需防火墙放行)
 echo.
 
-"%LLAMA_SERVER%" -m "%HYMT2_MODEL%" --port %PORT% --host 127.0.0.1 -c 2048 -ngl 99 --flash-attn --override-kv tokenizer.ggml.eos_token_id=int:120020
+"%LLAMA_SERVER%" -m "%HYMT3_MODEL%" --port %PORT% --host 127.0.0.1 -c 2048 -ngl 99 --flash-attn on --override-kv tokenizer.ggml.eos_token_id=int:120020
 
 if errorlevel 1 (
     echo.

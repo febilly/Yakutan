@@ -386,6 +386,33 @@ def _make_mock_state(executor=None, loop=None):
     return state
 
 
+def test_remote_final_uses_server_translation_without_second_request(monkeypatch):
+    import config
+
+    for name, value in {
+        "ENABLE_TRANSLATION": True, "TARGET_LANGUAGE": "zh-CN", "SECONDARY_TARGET_LANGUAGE": None,
+        "SMART_TARGET_PRIMARY_ENABLED": False, "SMART_TARGET_SECONDARY_ENABLED": False,
+        "TRANSLATION_API_TYPE": "hymt2", "ENABLE_REVERSE_TRANSLATION": False,
+    }.items():
+        monkeypatch.setattr(config, name, value)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        state = _make_mock_state(loop=loop)
+        callback = VRChatRecognitionCallback(state)
+        callback.loop = loop
+        done = asyncio.Event()
+        with patch("recognition_handler.osc_manager.send_text", new=AsyncMock(side_effect=lambda *_a, **_kw: done.set())):
+            callback.on_result(RecognitionEvent(text="Hello", is_final=True, source_language="en",
+                                                translation_target="zh", translation="你好"))
+            await asyncio.wait_for(done.wait(), timeout=2)
+        state.translator.translate.assert_not_called()
+        state.translator.append_history_entry.assert_called_once_with("Hello", "你好", "zh-CN")
+        assert "你好" in state.update_subtitles.call_args.args[1]
+
+    asyncio.run(exercise())
+
+
 class TestASRNotBlockedByTranslation:
     """Verify that ASR callbacks return immediately, even when translation is slow."""
 

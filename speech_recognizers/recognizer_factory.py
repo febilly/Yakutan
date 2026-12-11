@@ -12,16 +12,12 @@ from .dashscope_speech_recognizer import DashscopeSpeechRecognizer
 from .doubao_file_speech_recognizer import DoubaoFileSpeechRecognizer
 try:
     from local_inference import is_local_inference_build_enabled
-    from local_inference.model_manager import (
-        is_asr_cached as is_local_inference_cached,
-        is_silero_cached as is_local_vad_cached,
-    )
+    from local_inference.model_manager import is_asr_cached as is_local_inference_cached
     from .local_speech_recognizer import LocalSpeechRecognizer
 except ImportError:  # pragma: no cover
     LocalSpeechRecognizer = None  # type: ignore[assignment]
     is_local_inference_build_enabled = lambda: False  # type: ignore[assignment]
     is_local_inference_cached = lambda *args, **kwargs: False  # type: ignore[assignment]
-    is_local_vad_cached = lambda: False  # type: ignore[assignment]
 
 try:
     from .qwen_speech_recognizer import QwenSpeechRecognizer
@@ -376,6 +372,13 @@ def create_recognizer(
         return MonoAudioSpeechRecognizer(recognizer, input_channels=input_channels)
     
     elif backend == 'local':
+        if config.LOCAL_INFERENCE_BACKEND == 'remote':
+            from .remote_speech_recognizer import RemoteSpeechRecognizer
+
+            recognizer = RemoteSpeechRecognizer(
+                callback, _normalize_local_inference_language(source_language), corpus_text, sample_rate,
+            )
+            return MonoAudioSpeechRecognizer(recognizer, input_channels=input_channels)
         if LocalSpeechRecognizer is None:
             raise RuntimeError('LocalSpeechRecognizer 不可用，请安装本地 ASR 相关依赖')
 
@@ -419,15 +422,11 @@ def is_backend_available(backend: str) -> bool:
         api_key, app_id, access_key = _resolve_doubao_credentials()
         return bool(api_key or (app_id and access_key))
     elif backend == 'local':
-        if LocalSpeechRecognizer is None or not is_local_inference_build_enabled():
+        if not is_local_inference_build_enabled():
             return False
-        engine = getattr(config, 'LOCAL_INFERENCE_ENGINE', 'sensevoice')
         if getattr(config, 'LOCAL_INFERENCE_BACKEND', 'local') == 'remote':
-            return bool(
-                str(getattr(config, 'LOCAL_INFERENCE_SERVER_URL', '') or '').strip()
-                and is_local_vad_cached()
-            )
-        return bool(is_local_inference_cached(engine))
+            return bool(str(getattr(config, 'LOCAL_INFERENCE_SERVER_URL', '') or '').strip())
+        return LocalSpeechRecognizer is not None and bool(is_local_inference_cached('qwen3-asr'))
     else:
         return False
 

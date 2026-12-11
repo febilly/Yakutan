@@ -104,21 +104,11 @@ DOUBAO_ASR_MAX_BUFFER_SECONDS = 60
 # 本地语音识别配置（默认值沿用 LiveTranslate）
 # ============================================================================
 
-# 本地 ASR 引擎
-# 可选: 'sensevoice', 'qwen3-asr'（已移除 Fun-ASR-Nano）
-# sensevoice：INT8 ONNX，固定 CPU（约 1.5–2.5GB 内存；发布版可内置模型）
-# qwen3-asr：GGUF 解码跟随"运行位置"（GPU→走 Vulkan；CPU→CPU）；mtmd 音频编码见
-#            LOCAL_QWEN_ENCODER_DEVICE，可单独放 CPU 或显卡。显存占用见 QWEN3_ASR_VRAM_MB。
-LOCAL_INFERENCE_ENGINE = 'sensevoice'
-_VALID_LOCAL_INFERENCE_ENGINES = frozenset({'sensevoice', 'qwen3-asr'})
-if LOCAL_INFERENCE_ENGINE not in _VALID_LOCAL_INFERENCE_ENGINES:
-    LOCAL_INFERENCE_ENGINE = 'sensevoice'
-
-# 所有可选本地模型共用的运行方式与服务地址。remote 模式下 SenseVoice、Qwen3-ASR
-# 与 Hy-MT2 都连接同一个 WebSocket 端点；Silero VAD 仍留在客户端做低延迟切段。
+# 固定使用 Qwen3-ASR；远程模式通过 Opus v2 把切段、识别和翻译交给服务端。
+LOCAL_INFERENCE_ENGINE = 'qwen3-asr'
 LOCAL_INFERENCE_BACKEND = 'local'  # 'local' | 'remote'
 LOCAL_INFERENCE_SERVER_URL = ''
-LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS = 60
+LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS = 10
 
 
 def sanitize_local_inference_backend(value) -> str:
@@ -158,7 +148,7 @@ def clamp_vad_silence_duration(seconds: float) -> float:
     return min(VAD_SILENCE_DURATION_MAX, max(VAD_SILENCE_DURATION_MIN, float(seconds)))
 
 # 本地识别的运行位置：'auto'（自动挑一张 GPU，独显优先）、'cpu' 或 'vulkan:N'。
-# 只对 Qwen3-ASR 的 GGUF 解码器生效——SenseVoice 是 INT8 ONNX，固定跑 CPU。
+# 只对 Qwen3-ASR 的 GGUF 解码器生效。
 LOCAL_INFERENCE_DEVICE = 'auto'
 
 # Native Qwen3-ASR: Q6_K decoder + Q8_0 mmproj, llama.cpp b11985.
@@ -186,7 +176,7 @@ def sanitize_qwen_encoder_device(value) -> str:
 
 # 推测解码：把上一次的识别/翻译结果当作草稿，一次前向验证掉其中模型认同的部分。
 # 默认精确验证；Qwen 可启用草稿偏置以减少中间结果的近似词反复改写。
-# 实测（RTX 3080 / Vulkan）：ASR token 循环约 2.3x，Hy-MT2 按句长 1.1x–2.3x。
+# 实测（RTX 3080 / Vulkan）：ASR token 循环约 2.3x，Hy-MT3 按句长 1.1x–2.3x。
 LOCAL_SPECULATIVE_DECODE = True
 # Qwen uses greedy decoding for stable partials. Near-tie draft tokens are
 # retained except for the newest tail, which stays free to follow new audio.
@@ -194,7 +184,7 @@ LOCAL_QWEN_ASR_TEMPERATURE = 0.0
 LOCAL_QWEN_ASR_DRAFT_BIAS = 1.0
 LOCAL_QWEN_ASR_DRAFT_BIAS_TAIL_TOKENS = 6
 
-# Hy-MT2 本地推理：复用上一次 prompt 的公共前缀（背景/历史那段每次都一样），
+# Hy-MT3 本地推理：复用上一次 prompt 的公共前缀（背景/历史那段每次都一样），
 # 只重算发生变化的部分。GPU 上约省 5%，CPU 上 prefill 是大头、收益明显。
 LOCAL_MT_PROMPT_CACHE = True
 
@@ -204,7 +194,7 @@ QWEN3_ASR_VRAM_MB = {
     'decoder': 1530,  # Q6_K decoder + Q8_0 KV
     'encoder': 505,   # mtmd Q8_0 mmproj；仅在放到显卡时占显存
 }
-# Hy-MT2 本地翻译模型（GGUF q4）的显存占用（MB，来源项目估计值）。
+# Hy-MT3 本地翻译模型（GGUF q4）的显存占用（MB，来源项目估计值）。
 HYMT2_VRAM_MB = 1200
 
 # 本地增量识别（中间结果）
@@ -303,7 +293,7 @@ def bump_config_applied_at_ms() -> int:
 # 翻译 API 类型
 # 可选: 'google_web', 'google_dictionary', 'deepl', 'openrouter',
 #      'openrouter_streaming', 'openrouter_streaming_deepl_hybrid', 'qwen_mt',
-#      'hymt2'（Hy-MT2 流式修订翻译；远端地址与其他本地模型共用）
+#      'hymt2'（Hy-MT3 流式修订翻译；远端地址与其他本地模型共用）
 # 注意:
 # - openrouter / openrouter_streaming 表示基于 OpenAI 兼容接口的 LLM 翻译
 # - openrouter_streaming 是 LLM 翻译的流式模式，支持翻译部分结果
@@ -345,11 +335,11 @@ OPENAI_COMPAT_EXTRA_BODY_JSON = DEFAULT_LLM_EXTRA_BODY_JSON
 LLM_PARALLEL_FASTEST_MODE = 'off'
 
 # ============================================================================
-# Hy-MT2 流式修订翻译配置（WebSocket 无状态协议，见 Hy-MT2 INTEGRATION.md）
+# Hy-MT3 流式修订翻译配置（WebSocket 无状态协议，见 Hy-MT3 INTEGRATION.md）
 # ============================================================================
 
-# Hy-MT2 接入方式：'api' (外部 WebSocket 服务) 或 'local' (本地 GGUF 模型)
-HYMT2_BACKEND = 'api'
+# Hy-MT3 接入方式：'api' (外部 WebSocket 服务) 或 'local' (本地 GGUF 模型)
+HYMT2_BACKEND = 'local'
 
 # 本地 GGUF 推理的运行位置：'auto'（自动挑一张 GPU，独显优先）、'cpu'（纯 CPU）
 # 或 'vulkan:N'（指定第 N 张 GPU）。仅在 HYMT2_BACKEND = 'local' 时有意义。
@@ -847,7 +837,7 @@ def get_default_ui_config() -> dict:
             'llm_translation_style': DEFAULT_LLM_TRANSLATION_STYLE,
             'openai_compat_extra_body_json': DEFAULT_LLM_EXTRA_BODY_JSON,
             'llm_parallel_fastest_mode': 'off',
-            'hymt2_backend': 'api',
+            'hymt2_backend': 'local',
             'hymt2_websocket_url': '',
             'show_partial_results': False,
             'enable_furigana': False,

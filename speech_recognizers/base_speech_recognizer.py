@@ -18,6 +18,12 @@ class RecognitionEvent:
     # Callers can opt a non-final result into streaming translation even when
     # the ordinary punctuation-based trigger has not produced a stable segment.
     force_partial_translation: bool = False
+    # A remote subtitle stream already knows the ASR language and may have
+    # translated the same revision on the server.
+    source_language: Optional[str] = None
+    translation_target: Optional[str] = None
+    translation: Optional[str] = None
+    awaiting_remote_translation: bool = False
 
 
 class SpeechRecognitionCallback(ABC):

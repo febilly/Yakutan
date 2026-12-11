@@ -123,7 +123,7 @@ def prepare_qwen_llama_runtime_env() -> None:
     # 实时模型宁可明确加载失败，也不能把权重直接分配进系统内存后无提示地慢十倍。
     os.environ.pop("GGML_VK_ALLOW_SYSMEM_FALLBACK", None)
     # ggml-vulkan 默认优先把权重放进 device-local + host-visible 的内存类型（ReBAR）。
-    # Windows 会把这类分配记在 shared GPU memory 里，Qwen3-ASR 与 Hy-MT2 同进程加载时
+    # Windows 会把这类分配记在 shared GPU memory 里，Qwen3-ASR 与 Hy-MT3 同进程加载时
     # 两个模型的权重都落在那里，前向一次比普通显存慢数倍。关掉后只用普通 device-local 内存。
     os.environ["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"] = "1"
 
@@ -221,15 +221,16 @@ _MODEL_SIZE_BYTES = {
     "silero-vad": 1_300_000,
     "sensevoice": 380_000_000,
     "qwen3-asr": 2_030_000_000,
-    "hymt2": 1_100_000_000,
+    "hymt2": 1_133_080_672,
 }
 
-HYMT2_DIR_NAME = "hymt2"
-HYMT2_REPO_ID = "febilly/Hy-MT2-1.8B-StreamRevise-v4-GGUF"
-# 仓库里还有 .imatrix.gguf（量化用的校准数据），推理只需要这一个权重
-HYMT2_MODEL_FILE = "Hy-MT2-1.8B-StreamRevise-v4-Q4_K_M.gguf"
-HYMT2_REVISION = "e831109ad7153a2476d298f2cb14ab930b5e9b4f"
-HYMT2_SHA256 = "3bc3d83a15e9770338eee58183571f10b6af0adcef1bb65544feae4056266620"
+LEGACY_HYMT2_DIR_NAME = "hymt2"
+LEGACY_HYMT2_MODEL_FILE = "Hy-MT2-1.8B-StreamRevise-v4-Q4_K_M.gguf"
+HYMT3_DIR_NAME = "hymt3-1.8b"
+HYMT3_REPO_ID = "febilly/Hy-MT3-1.8B-StreamRevise-GGUF"
+HYMT3_MODEL_FILE = "Hy-MT3-1.8B-StreamRevise-Q4_K_M.gguf"
+HYMT3_REVISION = "9595d855734410036d8ad96f0b7dce18cd5746b4"
+HYMT3_SHA256 = "857a2c94c3026d19f4e207863182ccddc8cc5a8adabaee8ecca351b1a8947597"
 
 HF_ENDPOINT_OFFICIAL = "https://huggingface.co"
 # huggingface.co 不通时按顺序回退的镜像站（与官方站同构，resolve 路径一致）
@@ -764,39 +765,35 @@ def prepare_engine(engine: str, progress_callback=None) -> None:
 
 
 def get_hymt2_model_path() -> Path | None:
-    """获取本地 Hy-MT2 GGUF 模型文件路径（如果存在）。"""
-    hymt2_dir = MODELS_DIR / HYMT2_DIR_NAME
-    if hymt2_dir.is_dir():
-        gguf_files = sorted(hymt2_dir.glob("*.gguf"))
-        if gguf_files:
-            return gguf_files[0]
-    return None
+    """Resolve the fixed Hy-MT3 model under the local model root."""
+    path = MODELS_DIR / HYMT3_DIR_NAME / HYMT3_MODEL_FILE
+    return path if path.is_file() else None
 
 
 def is_hymt2_cached() -> bool:
-    """检测本地 Hy-MT2 GGUF 模型是否已就绪。"""
+    """检测本地 Hy-MT3 GGUF 模型是否已就绪。"""
     return get_hymt2_model_path() is not None
 
 
 def download_hymt2(progress_callback=None) -> None:
-    """下载本地 Hy-MT2 GGUF 权重；huggingface.co 不可达时自动改用镜像站。"""
+    """下载本地 Hy-MT3 GGUF 权重；huggingface.co 不可达时自动改用镜像站。"""
     apply_cache_env()
-    hymt2_dir = MODELS_DIR / HYMT2_DIR_NAME
-    hymt2_dir.mkdir(parents=True, exist_ok=True)
+    hymt3_dir = MODELS_DIR / HYMT3_DIR_NAME
+    hymt3_dir.mkdir(parents=True, exist_ok=True)
     if is_hymt2_cached():
-        logger.info("Hy-MT2 GGUF model already present: %s", get_hymt2_model_path())
+        logger.info("Hy-MT3 GGUF model already present: %s", get_hymt2_model_path())
     else:
-        _download_hymt2_weights(hymt2_dir / HYMT2_MODEL_FILE, progress_callback)
+        _download_hymt2_weights(hymt3_dir / HYMT3_MODEL_FILE, progress_callback)
 
-    # 本地 Hy-MT2 和 Qwen3-ASR 共用同一套 llama.cpp 运行时。只装翻译模型的用户机器上
+    # 本地 Hy-MT3 和 Qwen3-ASR 共用同一套 llama.cpp 运行时。只装翻译模型的用户机器上
     # 这些库还不存在，缺了就只能在加载模型时报 ctypes 错误，所以随权重一起备好。
     _ensure_llama_cpp_vulkan_to(_qwen_llama_vulkan_user_bin(), progress_callback)
 
 
 def _download_hymt2_weights(dest: Path, progress_callback=None) -> None:
     _download_hf_file(
-        HYMT2_REPO_ID, HYMT2_MODEL_FILE, dest, "Hy-MT2 模型", progress_callback,
-        revision=HYMT2_REVISION, sha256=HYMT2_SHA256,
+        HYMT3_REPO_ID, HYMT3_MODEL_FILE, dest, "Hy-MT3 模型", progress_callback,
+        revision=HYMT3_REVISION, sha256=HYMT3_SHA256,
     )
 
 
@@ -804,7 +801,7 @@ def get_hymt2_status() -> dict:
     hymt2_path = get_hymt2_model_path()
     return {
         "engine": "hymt2",
-        "display_name": "Hy-MT2 1.8B",
+        "display_name": "Hy-MT3 1.8B",
         "model_file": hymt2_path.name if hymt2_path else None,
         "model_path": str(hymt2_path) if hymt2_path else None,
         "ready": hymt2_path is not None and _runtime_ready(_qwen3_llama_bin_dir()),
@@ -951,6 +948,13 @@ def _legacy_files() -> list[Path]:
     found: list[Path] = []
     model_dir = MODELS_DIR / LEGACY_QWEN3_ASR_DIR_NAME
     found.extend(model_dir / name for name in LEGACY_QWEN3_ASR_FILES)
+    retired_models = {
+        SENSEVOICE_ONNX_DIR_NAME: SENSEVOICE_ONNX_FILES,
+        LEGACY_HYMT2_DIR_NAME: (LEGACY_HYMT2_MODEL_FILE,),
+    }
+    for name, files in retired_models.items():
+        for file in files:
+            found.extend(MODELS_DIR / name / (file + suffix) for suffix in ("", ".part"))
     runtime_dir = MODELS_DIR / LEGACY_RUNTIME_DIR_NAME
     runtime_stems = {"llama", "ggml", "ggml-base", "ggml-cpu", "ggml-vulkan",
                      "libllama", "libggml", "libggml-base", "libggml-cpu", "libggml-vulkan",
@@ -1017,7 +1021,8 @@ def remove_legacy_files() -> dict:
         except OSError as exc:
             logger.warning("Could not delete %s: %s", path, exc)
             failed.append(path.name)
-    for name in (LEGACY_QWEN3_ASR_DIR_NAME, LEGACY_RUNTIME_DIR_NAME):
+    for name in (LEGACY_QWEN3_ASR_DIR_NAME, LEGACY_RUNTIME_DIR_NAME,
+                 SENSEVOICE_ONNX_DIR_NAME, LEGACY_HYMT2_DIR_NAME):
         directory = MODELS_DIR / name
         if (directory.is_symlink() or getattr(directory, "is_junction", lambda: False)()
                 or not directory.resolve().is_relative_to(MODELS_DIR.resolve())):

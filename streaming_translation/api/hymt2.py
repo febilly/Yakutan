@@ -1,34 +1,19 @@
-"""
-Hy-MT2 (HunYuan-MT 1.8B) real-time streaming translation via WebSocket.
-
-Implements the stateless context-revision protocol documented in
-`Hy-MT2-1.8B 实时文本流翻译服务接入文档` (INTEGRATION.md):
-
-    Client -> Server : init / update (UTF-8 JSON text frames, one per frame)
-    Server -> Client : init_ok / translation / error
-
-Per the protocol the server keeps **no session state**: every ``update``
-message is fully self-contained and carries the client-held revision chain
-(``previous_source`` / ``previous_translation`` / ``history``).  This class
-owns that chain for the sentence currently being translated, exactly like the
-protocol prescribes.
-
-The WebSocket address is intentionally **not** hard-coded: it is injected by
-the caller (Web UI setting / ``HYMT2_WEBSOCKET_URL`` env var) and must be
-filled in by the user.
-"""
+"""Hy-MT3 StreamRevise backend for the saved `hymt2` translation option."""
 from __future__ import annotations
 
-import gc
 import json
 import logging
 from pathlib import Path
-import re
 import threading
 import time
 from typing import Dict, List, Optional
 
-from local_inference.hymt_prompt import render_trained_prompt, source_was_cut, trained_history
+from local_inference.hymt_engine import (
+    HyMT3LocalEngine as HyMT2LocalEngine, dispose_local_engine as _dispose_local_engine,
+)
+from local_inference.hymt_prompt import render_streamrevise_prompt, source_was_cut
+from local_inference.remote_client import PROTOCOL_VERSION, TEXT_SERVICE, normalize_server_url
+from shared.hymt_languages import normalize_hymt_language
 
 from .base import BaseTranslationAPI
 from local_inference.repetition_guard import (
@@ -44,23 +29,8 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 1
 MAX_HISTORY = 8        # 服务端接受 <=10 条，取 8 与本应用上下文窗口一致
 HISTORY_KEEP = 20      # 本地保留的完成句对上限（截断后再取最新一条发送）
-
-LANGUAGE_NAMES: Dict[str, str] = {
-    "zh": "Chinese",
-    "en": "English",
-    "ja": "Japanese",
-    "ko": "Korean",
-    "yue": "Cantonese",
-    "fr": "French",
-    "de": "German",
-    "es": "Spanish",
-    "ru": "Russian",
-    "it": "Italian",
-}
-
 
 def _local_backend_available() -> bool:
     """本地推理后端是否可用（仅本地推理版打包 / 源码模式带 local_inference 运行时）。"""
@@ -82,188 +52,6 @@ def _sanitize_local_device(value) -> str:
     if normalized.startswith("vulkan:") and normalized[len("vulkan:"):].isdigit():
         return normalized
     return "auto"
-
-
-class HyMT2LocalEngine:
-    """本地 Hy-MT2 GGUF 推理引擎（基于 llama.cpp / LlamaModel）。"""
-
-    def __init__(self, model_path: Optional[str] = None, device: str = "auto"):
-        from local_inference.gpu_devices import describe_device, resolve_device
-        from local_inference.model_manager import (
-            get_hymt2_model_path,
-            prepare_qwen_llama_runtime_env,
-        )
-
-        prepare_qwen_llama_runtime_env()
-        path = model_path or get_hymt2_model_path()
-        if not path or not Path(path).is_file():
-            raise FileNotFoundError(f"Hy-MT2 本地模型文件未找到: {path}")
-
-        from local_inference.vendor.qwen_asr_gguf.inference import llama as llama_mod
-        from local_inference.vendor.qwen_asr_gguf.inference.llama import (
-            LlamaBatch,
-            LlamaContext,
-            LlamaModel,
-            LlamaSampler,
-        )
-
-        self._llama_mod = llama_mod
-        self._LlamaBatch = LlamaBatch
-
-        # 解析运行位置：cpu -> 不卸载任何层；auto/vulkan:N -> 只用一张 GPU
-        # （load_model 已固定 split_mode = NONE，不会把层切到核显上）
-        n_gpu_layers, main_gpu, self.device = resolve_device(device)
-        logger.info(
-            "Hy-MT2 本地引擎运行位置: %s -> %s",
-            self.device,
-            describe_device(self.device),
-        )
-
-        self._LlamaSampler = LlamaSampler
-        self.model = LlamaModel(str(path), n_gpu_layers=n_gpu_layers, main_gpu=main_gpu)
-        self._n_ctx = 2048
-        import config as _config
-        self.ctx = LlamaContext(
-            self.model, n_ctx=self._n_ctx, n_outputs_max=64,
-            type_kv=8 if getattr(_config, "LOCAL_MT_KV_Q8", False) else None,
-        )
-        self.eos_token = self.model.token_eos()
-        self.stop_ids = set()
-        for s in (
-            self.model.token_to_piece(self.eos_token),
-            "<｜hy_place▁holder▁no▁2｜>",
-            "<｜hy_User｜>",
-            "<｜hy_Assistant｜>",
-            "<|im_end|>",
-            "<|endoftext|>",
-            "</s>",
-        ):
-            tid = self._special_token_id(s)
-            if tid >= 0:
-                self.stop_ids.add(tid)
-        self._engine_lock = threading.Lock()
-
-        from local_inference.spec_decode import SpeculativeDecoder
-
-        self._spec = SpeculativeDecoder(llama_mod, self.ctx, self.model)
-        # KV 里当前装着哪串 token（prompt + 已生成），供下一次比公共前缀
-        self._cached_tokens: List[int] = []
-
-    def _special_token_id(self, text: str) -> int:
-        """词表里真正的特殊 token 才能当停止符，普通文本返回 -1。
-
-        token_to_id 对普通文本会给出第一个片段（"</s>" -> "</"）；这个 GGUF 的 eos_token_id
-        还指向普通 token "$"。它们一旦进停止符表，译文写到这里就被截断了。
-        """
-        ids = self.model.tokenize(text, add_special=False, parse_special=True)
-        if len(ids) != 1 or ids == self.model.tokenize(text, add_special=False, parse_special=False):
-            return -1
-        return ids[0]
-
-    def _prefill(self, tokens: List[int], cached: List[int]) -> int:
-        """提交 prompt，返回本次真正送进模型的 token 数。
-
-        逐 token 调用 llama_decode 时每个 token 都要走一遍完整的 kernel 提交/
-        同步往返，实测 100+ token 的 prompt 比批量提交慢 30-40 倍；
-        批量语义与逐个等价（位置编码相同，只对末位 token 取 logits）。
-
-        流式修订里相邻两次 prompt 的开头（背景/历史那段）是一样的，KV 里已经算过；
-        只重算从第一处不同开始的尾巴，把前面留着。
-        """
-        n = len(tokens)
-        if n <= 0:
-            return 0
-        if n > self._n_ctx:
-            raise ValueError(f"prompt 超过上下文长度: {n} > {self._n_ctx}")
-
-        from local_inference.spec_decode import common_prefix_len
-
-        reuse = 0
-        if self._prompt_cache_enabled() and cached:
-            reuse = common_prefix_len(cached, tokens)
-            # 末位必须重算：要拿它的 logits 起头
-            reuse = min(reuse, n - 1)
-
-        if reuse > 0:
-            self._spec.seq_rm(reuse, -1)
-        else:
-            self.ctx.clear_kv_cache()
-
-        todo = tokens[reuse:]
-        self._spec.decode_tokens(todo, reuse, logits="last")
-        return len(todo)
-
-    @staticmethod
-    def _prompt_cache_enabled() -> bool:
-        import config as _config
-
-        return bool(getattr(_config, "LOCAL_MT_PROMPT_CACHE", True))
-
-    def generate(
-        self,
-        prompt: str,
-        max_tokens: int = 128,
-        draft: Optional[List[int]] = None,
-        repeat_penalty: float = 1.0,
-        stop_on_runaway: bool = False,
-    ) -> tuple[str, List[int]]:
-        """生成译文；返回 (清洗后的文本, 原始 token)。
-
-        ``draft`` 是上一次中间结果的 token：流式修订里新旧译文大段重合，一次前向就能
-        验证掉模型认同的部分。验证是精确比对，输出与逐 token 解码一致。
-
-        ``stop_on_runaway``：末尾复读到 RUNAWAY_REPEATS 次就停（先按 token 粗筛，命中再按文本确认）。
-        """
-        import config as _config
-        from local_inference.repetition_guard import RUNAWAY_REPEATS, tail_repeats, text_units
-
-        def runaway(toks: List[int]) -> bool:
-            if not tail_repeats(toks, RUNAWAY_REPEATS):
-                return False
-            return bool(tail_repeats(text_units(self.model.detokenize(toks)), RUNAWAY_REPEATS))
-
-        with self._engine_lock:
-            tokens = self.model.tokenize(prompt, add_special=False, parse_special=True)
-            max_tokens = min(int(max_tokens), self._n_ctx - len(tokens))
-            if max_tokens <= 0:
-                raise ValueError("Hy-MT2 prompt leaves no context space for translation")
-            # 中途出错时 KV 与 _cached_tokens 会对不上，先作废；成功后再写回真实内容
-            cached, self._cached_tokens = self._cached_tokens, []
-            n_new = self._prefill(tokens, cached)
-
-            sampler = self._LlamaSampler(
-                temperature=0.0, repeat_penalty=repeat_penalty, n_vocab=self.model.n_vocab
-            )
-            try:
-                use_draft = bool(getattr(_config, "LOCAL_SPECULATIVE_DECODE", True))
-                gen = self._spec.generate(
-                    sampler,
-                    len(tokens),
-                    stop_ids=self.stop_ids,
-                    # 上下文写满后 llama_decode 会失败，译文同样被截断；留在上下文之内。
-                    max_tokens=max_tokens,
-                    draft=draft if use_draft else None,
-                    on_token=runaway if stop_on_runaway else None,
-                )
-            finally:
-                del sampler
-
-            # KV 现在正好是 prompt + 生成的 token，下一次可以拿它比前缀
-            self._cached_tokens = list(tokens) + list(gen.tokens)
-
-            logger.debug(
-                "Hy-MT2 本地生成: %s token / %s 次前向 (草稿 %s/%s), prompt 复用 %s/%s",
-                len(gen.tokens), gen.n_passes, gen.n_accepted, gen.n_drafted,
-                len(tokens) - n_new, len(tokens),
-            )
-
-            raw = self.model.detokenize(gen.tokens)
-            # 只认全角竖线：这个词表没有 <|...|> 这种特殊 token，译文里的它是原文带来的普通文本。
-            clean = re.split(r"<｜.*?｜>", raw)[0].strip()
-            for prefix in ("Translation:", "翻译：", "译文："):
-                if clean.startswith(prefix):
-                    clean = clean[len(prefix) :].strip()
-            return clean, list(gen.tokens)
 
 
 # ── 进程内共享本地引擎注册表（引用计数） ─────────────────────────────────
@@ -352,7 +140,7 @@ def acquire_local_engine(
             entry["loading"] = False
             refcount = entry["refcount"]
         logger.info(
-            "Hy-MT2 本地引擎已加载（进程内共享实例，引用计数 %d）: %s",
+            "Hy-MT3 本地引擎已加载（进程内共享实例，引用计数 %d）: %s",
             refcount,
             key,
         )
@@ -378,30 +166,8 @@ def release_local_engine(engine: Optional[HyMT2LocalEngine]) -> bool:
         if not disposed:
             return False
     _dispose_local_engine(engine)
-    logger.info("Hy-MT2 本地引擎已卸载（引用计数归零，模型内存已释放）")
+    logger.info("Hy-MT3 本地引擎已卸载（引用计数归零，模型内存已释放）")
     return True
-
-
-def _dispose_local_engine(engine: HyMT2LocalEngine) -> None:
-    """释放 llama.cpp 模型/上下文内存（通过包装对象的 __del__）。
-
-    先等推理锁：若此刻有请求正在推理则等它结束，避免释放正在使用的模型。
-    """
-    engine_lock = getattr(engine, "_engine_lock", None)
-    if engine_lock is not None:
-        engine_lock.acquire()
-    try:
-        # 释放靠的是引用计数归零后包装对象的 __del__，所以每一个持有 ctx/model 的东西
-        # 都得放手——推测解码器也持有它们，漏掉它显存就要留到进程退出才还。
-        engine._spec = None
-        engine._cached_tokens = []
-        # 先释放上下文（llama_free），再释放模型（llama_model_free）
-        engine.ctx = None
-        engine.model = None
-    finally:
-        if engine_lock is not None:
-            engine_lock.release()
-    gc.collect()
 
 
 def get_local_engine_runtime_status() -> Dict:
@@ -425,7 +191,7 @@ def get_local_engine_runtime_status() -> Dict:
 
 
 class HyMT2API(BaseTranslationAPI):
-    """Hy-MT2 实时流式修订翻译（支持 WebSocket 外部服务与本地 GGUF 推理）。"""
+    """Hy-MT3 实时流式修订翻译（支持 WebSocket 外部服务与本地 GGUF 推理）。"""
 
     SUPPORTS_CONTEXT = True
 
@@ -438,14 +204,14 @@ class HyMT2API(BaseTranslationAPI):
         timeout: float = 30.0,
         max_retries: int = 3,
         proxy_url: Optional[str] = None,
-        backend: str = "api",
+        backend: str = "local",
         model_path: Optional[str] = None,
         local_device: str = "auto",
     ):
-        self.backend = (backend or "api").lower().strip()
+        self.backend = (backend or "local").lower().strip()
         if self.backend == "local" and not _local_backend_available():
             logger.warning(
-                "Hy-MT2 本地推理运行时不可用（标准版不含本地模型支持），已回退到 API 后端"
+                "Hy-MT3 本地推理运行时不可用（标准版不含本地模型支持），已回退到 API 后端"
             )
             self.backend = "api"
         self.websocket_url = (websocket_url or "").strip()
@@ -456,12 +222,8 @@ class HyMT2API(BaseTranslationAPI):
         self.local_device = _sanitize_local_device(local_device)
         self._local_engine: Optional[HyMT2LocalEngine] = None
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._ws = None
-        self._boot_ms = time.time() * 1000
-        self.reset_session()
-        self._ws = None
-        self._boot_ms = time.time() * 1000
         self.reset_session()
 
     # ── Session / chain state ─────────────────────────────────────────
@@ -472,30 +234,20 @@ class HyMT2API(BaseTranslationAPI):
         已完成句子的 ``history`` 保留（仍可作为上下文），仅清空当前句。
         """
         with self._lock:
-            self._seq = 0
-            self._utterance_id = -1  # 首次调用自增后从 0 开始
             self._prev_source: Optional[str] = None
             self._prev_translation: Optional[str] = None
             # 上一次中间译文的 token，作为下一次修订的推测解码草稿（仅 local 后端用）
             self._prev_tokens: List[int] = []
             self._last_final = True
-            self._sent_any = False
             self._last_source_lang: Optional[str] = None
             self._last_target_lang: Optional[str] = None
-            self._utt_start_ms: Optional[float] = None
             self._history: List[List[str]] = []
 
     # ── Language helpers ───────────────────────────────────────────────
 
     @staticmethod
     def _normalize_lang(code: Optional[str]) -> str:
-        """小写并去掉地区后缀（zh-CN -> zh），'auto'/空 -> ''。"""
-        if not code:
-            return ""
-        norm = str(code).strip().lower()
-        if not norm or norm == "auto":
-            return ""
-        return norm.split("-")[0]
+        return normalize_hymt_language(code)
 
     def _resolve_source_lang(self, source_language: str, detected: Optional[str]) -> str:
         code = self._normalize_lang(detected) or self._normalize_lang(source_language)
@@ -530,7 +282,7 @@ class HyMT2API(BaseTranslationAPI):
             release_local_engine(engine)
             return True
         except Exception as e:
-            logger.warning("Hy-MT2 本地引擎释放失败: %s", e)
+            logger.warning("Hy-MT3 本地引擎释放失败: %s", e)
             return False
 
     def close(self) -> None:
@@ -557,41 +309,33 @@ class HyMT2API(BaseTranslationAPI):
             raise RuntimeError(f"unexpected non-object message: {data!r}")
         return data
 
-    def _open_connection(self, source_lang: str, target_lang: str) -> None:
+    def _open_connection(self) -> None:
         """Open a WebSocket connection and complete the ``init`` handshake."""
         last_error: Optional[Exception] = None
-        connect_kwargs: Dict = {"open_timeout": self.timeout}
+        connect_kwargs: Dict = {"open_timeout": self.timeout, "close_timeout": 1}
         if self._proxy_url:
             connect_kwargs["proxy"] = self._proxy_url
 
         for attempt in range(self.max_retries + 1):
             ws = None
             try:
-                ws = _sync_ws_connect(self.websocket_url, **connect_kwargs)
-                init_payload = {
-                    "type": "init",
-                    "service": "hymt2",
-                    "protocol_version": PROTOCOL_VERSION,
-                    "source_lang": source_lang or self.DEFAULT_SOURCE_LANG,
-                    "target_lang": target_lang or self.DEFAULT_TARGET_LANG,
-                    "preset": "standard",
-                    "hypothesis_mode": "sentence_revision",
-                    "source_token_join_mode": "verbatim",
-                }
-                ws.send(json.dumps(init_payload, ensure_ascii=False))
+                ws = _sync_ws_connect(normalize_server_url(self.websocket_url), **connect_kwargs)
+                ws.send(json.dumps({
+                    "type": "init", "service": TEXT_SERVICE, "protocol_version": PROTOCOL_VERSION,
+                }))
                 reply = self._recv_json(ws)
-                if reply.get("type") != "init_ok":
-                    raise RuntimeError(f"init failed: {reply}")
-                if reply.get("hypothesis_mode") != "sentence_revision" or (
-                    reply.get("source_token_join_mode") != "verbatim"
+                if (
+                    reply.get("type") != "init_ok"
+                    or reply.get("service") != TEXT_SERVICE
+                    or reply.get("protocol_version") != PROTOCOL_VERSION
                 ):
                     raise RuntimeError(
-                        f"incompatible Hy-MT2 server (protocol check failed): {reply}"
+                        "远程服务不支持文本翻译，请使用 Yakutan v2 服务端或切换到本机翻译"
                     )
                 self._ws = ws
                 if attempt:
                     logger.info(
-                        "Hy-MT2 connection established after %d retries", attempt
+                        "Hy-MT3 connection established after %d retries", attempt
                     )
                 return
             except Exception as exc:  # noqa: BLE001 - surface as [ERROR]
@@ -605,7 +349,7 @@ class HyMT2API(BaseTranslationAPI):
                     time.sleep(min(2 ** attempt, 8.0))
 
         raise RuntimeError(
-            f"cannot connect to Hy-MT2 service at {self.websocket_url!r}: "
+            f"cannot connect to Hy-MT3 service: "
             f"{last_error}"
         )
 
@@ -613,10 +357,7 @@ class HyMT2API(BaseTranslationAPI):
         with self._lock:
             ws = self._ws
             if ws is None:
-                self._open_connection(
-                    payload.get("source_lang") or "",
-                    payload.get("target_lang") or "",
-                )
+                self._open_connection()
                 ws = self._ws
             try:
                 ws.send(json.dumps(payload, ensure_ascii=False))
@@ -626,9 +367,9 @@ class HyMT2API(BaseTranslationAPI):
                 self._close_ws()
                 raise
             if reply.get("type") == "error":
-                raise RuntimeError(f"Hy-MT2 server error: {reply}")
+                raise RuntimeError(str(reply.get("message") or reply.get("code") or "Hy-MT3 server error"))
             if reply.get("type") != "translation":
-                raise RuntimeError(f"unexpected Hy-MT2 message: {reply}")
+                raise RuntimeError(f"unexpected Hy-MT3 message: {reply}")
             return reply
 
     # ── History helpers ────────────────────────────────────────────────
@@ -658,30 +399,6 @@ class HyMT2API(BaseTranslationAPI):
 
     # ── Translation entry point ────────────────────────────────────────
 
-    def _try_reuse_final(
-        self, text: str, source_lang: str, target_lang: str
-    ) -> Optional[str]:
-        """终句原文与上一次中间结果完全一致（且语言方向一致）时，跳过这次
-        重复请求/推理，直接复用上一次的译文，并按终句方式收尾修订链
-        （记入历史、清空当前句 prev、标记终译），等价于正常终句响应的效果。"""
-        with self._lock:
-            if self._last_final or self._prev_source is None or self._prev_source != text:
-                return None
-            if self._last_source_lang != source_lang or self._last_target_lang != target_lang:
-                return None
-            display = (self._prev_translation or "").strip()
-            if not display or display.startswith("[ERROR]"):
-                return None
-            print("[Hy-MT2] 终句原文与上次中间结果一致，复用上次译文（省一次调用）")
-            if text.strip():
-                self._history.append([text, display])
-                self._history = self._history[-HISTORY_KEEP:]
-            self._prev_source = None
-            self._prev_translation = None
-            self._prev_tokens = []
-            self._last_final = True
-            return display
-
     def translate(
         self,
         text: str,
@@ -702,11 +419,6 @@ class HyMT2API(BaseTranslationAPI):
         )
         history = self._history_from_context_pairs(context_pairs)
 
-        if not is_partial:
-            reused = self._try_reuse_final(text, source_lang, target_lang)
-            if reused is not None:
-                return reused
-
         if self.backend == "local":
             try:
                 if self._local_engine is None:
@@ -722,44 +434,30 @@ class HyMT2API(BaseTranslationAPI):
                     history=history,
                 )
             except Exception as e:
-                logger.warning("Hy-MT2 local translate failed: %s", e)
-                return f"[ERROR] Hy-MT2 本地模型错误: {e}"
+                logger.warning("Hy-MT3 local translate failed: %s", e)
+                return f"[ERROR] Hy-MT3 本地模型错误: {e}"
 
         if not self.websocket_url:
             return (
-                "[ERROR] Hy-MT2: WebSocket 地址未配置，请在网页「翻译API设置」"
-                "中填写 Hy-MT2 WebSocket 地址（或设置 HYMT2_WEBSOCKET_URL）。"
+                "[ERROR] Hy-MT3: WebSocket 地址未配置，请在网页「翻译API设置」"
+                "中填写远程推理服务地址。"
             )
 
         try:
-            payload, previous_translation = self._build_update(
-                text=text,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                is_partial=is_partial,
-                history=history,
-            )
-            reply = self._request(payload)
-
-            committed = str(reply.get("committed_text") or "")
-            buffer_text = str(reply.get("buffer_text") or "")
-            display = (committed + buffer_text).strip()
-            if not display:
-                # stop_reason="wait"：无新内容，保持上一版显示（不返回空串）
-                display = previous_translation or ""
-
-            self._record_response(
-                text=text,
-                display=display,
-                is_partial=is_partial,
-                source_lang=source_lang,
-                target_lang=target_lang,
-            )
+            with self._lock:
+                payload, previous_translation = self._build_update(
+                    text=text, source_lang=source_lang, target_lang=target_lang,
+                    is_partial=is_partial, history=history,
+                )
+                reply = self._request(payload)
+                display = str(reply.get("text") or "").strip() or previous_translation or ""
+                self._record_response(text=text, display=display, is_partial=is_partial,
+                                      source_lang=source_lang, target_lang=target_lang)
             return display
 
         except Exception as e:
-            logger.warning("Hy-MT2 translate failed: %s", e)
-            return f"[ERROR] Hy-MT2: {e}"
+            logger.warning("Hy-MT3 translate failed: %s", e)
+            return f"[ERROR] Hy-MT3: {e}"
 
     def _translate_local(
         self,
@@ -771,25 +469,23 @@ class HyMT2API(BaseTranslationAPI):
         history: List[List[str]],
     ) -> str:
         with self._lock:
-            if self._last_final:
-                self._prev_source = None
-                self._prev_translation = None
-                self._prev_tokens = []
-
-            if source_was_cut(self._prev_source, text):
-                self._prev_source = None
-                self._prev_translation = None
-                self._prev_tokens = []
-            content = render_trained_prompt(
-                source_name=LANGUAGE_NAMES.get(source_lang, source_lang),
-                target_name=LANGUAGE_NAMES.get(target_lang, target_lang),
-                history=trained_history(self._history + history),
-                previous_source=self._prev_source or "",
-                previous_translation=self._prev_translation or "",
-                current_source=text,
+            direction_changed = (
+                self._last_source_lang not in (None, source_lang)
+                or self._last_target_lang not in (None, target_lang)
             )
-
-            prompt = f"<｜hy_begin▁of▁sentence｜><｜hy_User｜>{content}<｜hy_Assistant｜>"
+            if self._last_final or direction_changed or source_was_cut(self._prev_source, text):
+                self._prev_source = None
+                self._prev_translation = None
+                self._prev_tokens = []
+            if direction_changed:
+                self._history.clear()
+            prompt = render_streamrevise_prompt(
+                target_lang=target_lang,
+                current_source=text,
+                is_partial=is_partial,
+                history=[pair[0] for pair in (history or self._history)],
+                previous_translation=self._prev_translation or "",
+            )
             if self._local_engine is None:
                 display = ""
             else:
@@ -809,7 +505,7 @@ class HyMT2API(BaseTranslationAPI):
                 self._prev_tokens = [] if not is_partial else out_tokens
                 # 临时：本地模型每次推理后输出一行日志，记录本次耗时（毫秒）
                 print(
-                    f"[Hy-MT2 本地] 推理完成（{'最终' if not is_partial else '中间'}）: "
+                    f"[Hy-MT3 本地] 推理完成（{'最终' if not is_partial else '中间'}）: "
                     f"耗时 {(time.monotonic() - inference_started) * 1000.0:.0f}ms"
                 )
 
@@ -843,48 +539,21 @@ class HyMT2API(BaseTranslationAPI):
                     and target_lang != self._last_target_lang
                 )
             )
-            new_utterance = (not self._sent_any) or self._last_final or direction_changed
-            if not new_utterance and source_was_cut(self._prev_source, text):
+            if self._last_final or direction_changed or source_was_cut(self._prev_source, text):
                 self._prev_source = None
                 self._prev_translation = None
-                self._prev_tokens = []
-            if new_utterance:
-                self._utterance_id += 1
-                self._prev_source = None
-                self._prev_translation = None
-                self._prev_tokens = []
-                self._utt_start_ms = time.time() * 1000
-
-            self._seq += 1
-            self._sent_any = True
-            previous_source = self._prev_source
+            if direction_changed:
+                self._history.clear()
             previous_translation = self._prev_translation
-            local_history = self._history[-MAX_HISTORY:]
-
-            self._last_source_lang = source_lang
-            self._last_target_lang = target_lang
-            self._last_final = not is_partial
 
             payload: Dict = {
-                "type": "update",
-                "seq": self._seq,
-                "utterance_id": self._utterance_id,
-                "words": [[text, None, None]],
-                "clock_ms": int(
-                    time.time() * 1000 - (self._utt_start_ms or self._boot_ms)
-                ),
+                "type": "translate_text",
                 "is_final": not is_partial,
                 "source": text,
-                "source_lang": source_lang,
                 "target_lang": target_lang,
+                "previous_translation": previous_translation or "",
+                "history": [pair[0] for pair in (history or self._history[-MAX_HISTORY:])],
             }
-            if previous_source is not None:
-                payload["previous_source"] = previous_source
-            if previous_translation is not None:
-                payload["previous_translation"] = previous_translation
-            history_send = history or local_history
-            if history_send:
-                payload["history"] = history_send
         return payload, previous_translation
 
     def _record_response(
@@ -897,6 +566,9 @@ class HyMT2API(BaseTranslationAPI):
         target_lang: str,
     ) -> None:
         with self._lock:
+            self._last_final = not is_partial
+            self._last_source_lang = source_lang
+            self._last_target_lang = target_lang
             if not is_partial:
                 # 句子已完成：记入历史，清空修订链（下一条 update 自动开新句）
                 if text.strip() and display.strip():

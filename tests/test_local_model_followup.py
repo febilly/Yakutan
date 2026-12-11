@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'remote_inference_s
 from local_inference.mtmd_audio import _on_mtmd_log
 from local_inference.repetition_guard import max_translation_tokens, RETRY_REPEAT_PENALTY
 from local_inference.spec_decode import SpeculativeDecoder
-from remote_inference_service import server, server_windows
+from remote_inference_service import stream_session
 from streaming_translation.api.hymt2 import HyMT2API, HyMT2LocalEngine
 
 
@@ -122,33 +122,31 @@ def test_source_repetition_does_not_trigger_retry():
     assert len(engine.calls) == 1 and engine.calls[0][1]['stop_on_runaway'] is False
 
 
-@pytest.mark.parametrize('module', [server, server_windows])
-def test_remote_translation_passes_adaptive_cap_to_both_attempts(module):
-    class Backend:
-        def __init__(self): self.calls = []
-        async def complete(self, prompt, **kwargs):
-            self.calls.append(kwargs)
-            return 'Run, ' * 12 if len(self.calls) == 1 else '完整译文'
-    backend = Backend()
+def test_remote_translation_passes_adaptive_cap_to_both_attempts():
+    backend = stream_session.HyMTBackend()
+    backend._engine = engine = RecordingEngine(['Run, ' * 12, '完整译文'])
     source = ''.join(str(i) + '词' for i in range(80))
-    assert asyncio.run(module._translate(backend, 'prompt', source)) == '完整译文'
-    assert backend.calls == [dict(max_new_tokens=2 * len(source)),
-                             dict(repeat_penalty=RETRY_REPEAT_PENALTY, max_new_tokens=2 * len(source))]
+    result = asyncio.run(backend.translate(source, 'zh', is_partial=True,
+                                           history=[], previous_translation=''))
+    assert result == '完整译文'
+    assert [options['max_tokens'] for _, options in engine.calls] == [2 * len(source)] * 2
+    assert engine.calls[-1][1]['repeat_penalty'] == RETRY_REPEAT_PENALTY
 
 
-@pytest.mark.parametrize('module', [server, server_windows])
-def test_external_backend_keeps_bos_cap_and_retry_penalty(module, tmp_path, monkeypatch):
+def test_external_backend_keeps_bos_cap_and_retry_penalty(monkeypatch):
+    import io
+
     bodies = []
-    class Response:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self): return b'{"content":"translation"}'
     def open_url(request, **kwargs):
         bodies.append(json.loads(request.data))
-        return Response()
-    monkeypatch.setattr(module.urllib.request, 'urlopen', open_url)
-    backend = (module.HyMT2Backend(tmp_path, 'http://localhost/completion', 160)
-               if module is server_windows else module.HyMT2Backend('http://localhost/completion', 160))
-    assert asyncio.run(backend.complete('prompt', repeat_penalty=1.15, max_new_tokens=600)) == 'translation'
-    assert bodies[0]['n_predict'] == 600 and bodies[0]['repeat_penalty'] == 1.15
+        return io.BytesIO(b'{"content":"translation"}')
+
+    monkeypatch.setattr(stream_session, 'urlopen', open_url)
+    backend = stream_session.HyMTBackend('http://localhost/completion')
+    source = 'Hello ' * 100
+    result = asyncio.run(backend.translate(source, 'zh', is_partial=False,
+                                           history=[], previous_translation=''))
+    assert result == 'translation'
+    assert bodies[0]['n_predict'] == max_translation_tokens(source)
     assert bodies[0]['prompt'].startswith('<｜hy_begin▁of▁sentence｜>')
+    assert '<｜hy_end▁of▁sentence｜>' in bodies[0]['stop']

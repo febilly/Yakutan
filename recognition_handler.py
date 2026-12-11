@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import config
 from error_reporting import asr_backend_key, record_error
 from osc_manager import osc_manager
+from shared.hymt_languages import normalize_hymt_language
 from speech_recognizers.base_speech_recognizer import (
     RecognitionEvent,
     SpeechRecognitionCallback,
@@ -231,6 +232,15 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         return normalize_lang_code(lang)
 
     @staticmethod
+    def _provided_translation(event: Optional[RecognitionEvent], target: Optional[str]) -> Optional[str]:
+        if (
+            event and event.translation and config.TRANSLATION_API_TYPE == "hymt2"
+            and normalize_hymt_language(event.translation_target) == normalize_hymt_language(target)
+        ):
+            return event.translation
+        return None
+
+    @staticmethod
     def _should_translate(source_lang: Optional[str], target_lang: Optional[str]) -> bool:
         """当目标语言有效且与源语言不同，才需要执行翻译。"""
         normalized_target = normalize_optional_language_code(target_lang)
@@ -433,6 +443,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         final_output_version,
         async_result_seq,
         session_generation,
+        remote_result=None,
     ) -> None:
         """对流式翻译请求做消抖。"""
         if not self.loop:
@@ -455,6 +466,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                     final_output_version,
                     async_result_seq,
                     session_generation,
+                    remote_result=remote_result,
                 )
             )
 
@@ -533,6 +545,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         request_id: int,
         async_result_seq: int,
         session_generation: int,
+        primary_translation: Optional[str] = None,
     ) -> bool:
         if not self.loop:
             return False
@@ -555,6 +568,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                     request_id=request_id,
                     async_result_seq=async_result_seq,
                     session_generation=session_generation,
+                    primary_translation=primary_translation,
                 )
             )
 
@@ -581,6 +595,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         previous_source_segment: Optional[str],
         async_result_seq: int,
         session_generation: int,
+        primary_translation: Optional[str] = None,
     ) -> None:
         """Non-blocking: run final translation in executor, post results to event loop.
 
@@ -604,7 +619,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                     translated_text = text
                     secondary_translated_text = text
                     if primary_should_translate:
-                        translated_text = translate_with_backend(
+                        translated_text = primary_translation or translate_with_backend(
                             s.translator, s.deepl_fallback_translator,
                             text, actual_target,
                             previous_translation, use_deepl_final,
@@ -626,7 +641,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 else:
                     secondary_translated_text = None
                     if primary_should_translate:
-                        translated_text = translate_with_backend(
+                        translated_text = primary_translation or translate_with_backend(
                             s.translator, s.deepl_fallback_translator,
                             text, actual_target,
                             previous_translation, use_deepl_final,
@@ -879,6 +894,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         final_output_version,
         async_result_seq,
         session_generation,
+        remote_result=None,
     ):
         """异步流式翻译任务"""
         s = self.state
@@ -888,7 +904,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             if not self._is_session_generation_current(session_generation):
                 return
             detected_lang_info = s.language_detector.detect(segment)
-            detected_lang = detected_lang_info['language']
+            detected_lang = (remote_result.source_language if remote_result else None) or detected_lang_info['language']
             primary_enabled = getattr(config, 'SMART_TARGET_PRIMARY_ENABLED', False)
             secondary_enabled = getattr(config, 'SMART_TARGET_SECONDARY_ENABLED', False)
             smart_primary, smart_secondary = self._resolve_smart_targets(detected_lang)
@@ -928,7 +944,10 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             translated_text = segment
             secondary_translated_text = segment if use_secondary_output else None
 
-            if primary_should_translate:
+            primary_translation = self._provided_translation(remote_result, actual_target)
+            if primary_should_translate and primary_translation:
+                translated_text = primary_translation
+            elif primary_should_translate:
                 primary_future = loop.run_in_executor(
                     s.executor,
                     lambda: s.translator.translate(
@@ -1127,6 +1146,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         request_id: int,
         async_result_seq: int,
         session_generation: int,
+        primary_translation: Optional[str] = None,
     ) -> None:
         s = self.state
         try:
@@ -1139,7 +1159,9 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
             primary_future = None
             secondary_future = None
-            if primary_should_translate:
+            if primary_should_translate and primary_translation:
+                translated_text = primary_translation
+            elif primary_should_translate:
                 primary_future = loop.run_in_executor(
                     s.executor,
                     lambda: translate_with_backend(
@@ -1386,13 +1408,17 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 session_generation,
             )
 
-            if config.ENABLE_TRANSLATION and getattr(config, 'TRANSLATE_PARTIAL_RESULTS', False):
+            if (
+                config.ENABLE_TRANSLATION and getattr(config, 'TRANSLATE_PARTIAL_RESULTS', False)
+                and not event.awaiting_remote_translation
+            ):
                 force_partial_translation = bool(event.force_partial_translation)
                 segment = text if force_partial_translation else self._extract_streaming_segment(text)
                 if (
                     (force_partial_translation or self._should_trigger_partial_translation(segment))
-                    and segment != self.last_partial_source_segment
-                    and segment != self.pending_partial_segment
+                    and (event.translation or (
+                        segment != self.last_partial_source_segment and segment != self.pending_partial_segment
+                    ))
                     and self.loop
                 ):
                     with self._translate_ordering_lock:
@@ -1409,6 +1435,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         final_output_version,
                         async_result_seq,
                         session_generation,
+                        remote_result=event if event.source_language else None,
                     )
 
         else:
@@ -1427,13 +1454,13 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
             if not config.ENABLE_TRANSLATION:
                 source_lang_info = s.language_detector.detect(text)
-                source_lang = source_lang_info['language']
+                source_lang = event.source_language or source_lang_info['language']
                 display_text = get_display_text(text, source_lang)
                 print(f'识别：{display_text}')
                 s.update_subtitles(display_text, "", is_ongoing, "")
             else:
                 source_lang_info = s.language_detector.detect(text)
-                source_lang = source_lang_info['language']
+                source_lang = event.source_language or source_lang_info['language']
 
                 normalized_source = self._normalize_lang(source_lang)
                 primary_enabled = getattr(config, 'SMART_TARGET_PRIMARY_ENABLED', False)
@@ -1509,6 +1536,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 async_result_seq = self._next_async_result_seq()
                 self._reset_partial_translation_state()
 
+                primary_translation = self._provided_translation(event, actual_target)
                 if my_final_tid is not None:
                     if self._schedule_final_translation_task(
                         text=text,
@@ -1526,6 +1554,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         request_id=my_final_tid,
                         async_result_seq=async_result_seq,
                         session_generation=session_generation,
+                        primary_translation=primary_translation,
                     ):
                         return
                     self._dispatch_final_translation_to_executor(
@@ -1543,6 +1572,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         previous_source_segment=previous_source_segment,
                         async_result_seq=async_result_seq,
                         session_generation=session_generation,
+                        primary_translation=primary_translation,
                     )
                     return
 

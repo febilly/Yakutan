@@ -1,69 +1,55 @@
 #!/usr/bin/env python3
-"""Unified WebSocket inference service for Yakutan's selectable local models."""
+"""Unified WebSocket inference service for Yakutan's Qwen3-ASR and Hy-MT3 streaming."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
+import hmac
+import logging
 import json
 import os
 import socket
 import sys
-import urllib.request
-from dataclasses import dataclass, field
+from http import HTTPStatus
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
-PROTOCOL_VERSION = 1
-ASR_ENGINES = ("sensevoice", "qwen3-asr")
-CHAT_PREFIX = "<｜hy_begin▁of▁sentence｜><｜hy_User｜>"
-CHAT_SUFFIX = "<｜hy_Assistant｜>"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-# Hy-MT2 base target languages (https://huggingface.co/tencent/Hy-MT2-1.8B#supported-languages).
-# Kept in step with realtime-subtitle's shared/hymt_languages.py; clients of both apps send these codes.
-LANGUAGE_NAMES = {
-    "zh": "Chinese", "en": "English", "fr": "French", "pt": "Portuguese",
-    "es": "Spanish", "ja": "Japanese", "tr": "Turkish", "ru": "Russian",
-    "ar": "Arabic", "ko": "Korean", "th": "Thai", "it": "Italian",
-    "de": "German", "vi": "Vietnamese", "ms": "Malay", "id": "Indonesian",
-    "fil": "Filipino", "hi": "Hindi", "zh-hant": "Chinese (Traditional)", "pl": "Polish",
-    "cs": "Czech", "nl": "Dutch", "km": "Khmer", "my": "Burmese",
-    "fa": "Persian", "gu": "Gujarati", "ur": "Urdu", "te": "Telugu",
-    "mr": "Marathi", "he": "Hebrew", "bn": "Bengali", "ta": "Tamil",
-    "uk": "Ukrainian", "bo": "Tibetan", "kk": "Kazakh", "mn": "Mongolian",
-    "ug": "Uyghur", "yue": "Cantonese",
-}
+from local_inference.remote_client import PROTOCOL_VERSION, REQUIRED_AUDIO_ENCODING, STREAM_SERVICE, TEXT_SERVICE
+from remote_inference_service.stream_session import (
+    ASRSessionState, HyMTBackend, MODEL_KIND, check_stream_dependencies,
+    handle_subtitle_stream, handle_text_translation,
+)
 
-
-def _language_name(code: str) -> str:
-    """Full Hy-MT2 name; zh-TW/zh-HK/zh-Hant map to Traditional Chinese, tl to Filipino."""
-    raw = str(code or "").strip().lower().replace("_", "-").split(".", 1)[0]
-    parts = raw.split("-")
-    if parts[0] == "zh":
-        hant = "hans" not in parts and any(part in {"hant", "tw", "hk", "mo"} for part in parts)
-        normalized = "zh-hant" if hant else "zh"
-    else:
-        normalized = "fil" if parts[0] == "tl" else parts[0]
-    return LANGUAGE_NAMES.get(normalized, normalized)
+logger = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18775)
-    parser.add_argument("--runtime-root", default=os.getenv("YAKUTAN_RUNTIME_ROOT", ""))
-    parser.add_argument("--models-root", default=os.getenv("YAKUTAN_MODELS_ROOT", ""))
+    parser.add_argument("--runtime-root", default=os.getenv("YAKUTAN_RUNTIME_ROOT", str(PROJECT_ROOT)))
+    parser.add_argument("--models-root", default=os.getenv("YAKUTAN_MODELS_ROOT", str(PROJECT_ROOT / "local_asr_models")))
     parser.add_argument(
         "--llama-url",
-        default=os.getenv("YAKUTAN_HYMT2_LLAMA_URL", "http://127.0.0.1:18776/completion"),
+        default=os.getenv("YAKUTAN_HYMT3_LLAMA_URL", ""),
     )
-    parser.add_argument("--max-message-bytes", type=int, default=16 * 1024 * 1024)
-    parser.add_argument("--hymt2-max-new-tokens", type=int, default=160)
-    parser.add_argument("--history-limit", type=int, default=10)
+    parser.add_argument("--max-message-bytes", type=int, default=128 * 1024)
+    parser.add_argument("--device", default=os.getenv("YAKUTAN_HYMT3_DEVICE", "auto"))
+    parser.add_argument("--auth-token", default=os.getenv("YAKUTAN_REMOTE_AUTH_TOKEN", ""))
+    parser.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--microbatch", action=argparse.BooleanOptionalAction,
+                        default=sys.platform != "win32",
+                        help="share a multi-sequence Qwen context (default on Linux)")
     parser.add_argument(
         "--qwen-workers", type=int,
         default=int(os.getenv("YAKUTAN_QWEN_WORKERS", "16")),
@@ -98,48 +84,35 @@ def configure_runtime(runtime_root: Path, models_root: Path) -> None:
     config.LOCAL_QWEN_LOG_PIPELINE_TIMING = True
 
 
-def _model_status(models_root: Path) -> dict[str, dict[str, Any]]:
-    from local_inference.model_manager import qwen3_required_paths
-    expected = {
-        "sensevoice": [
-            models_root / "sensevoice-onnx" / "am.mvn",
-            models_root / "sensevoice-onnx" / "embedding.npy",
-            models_root / "sensevoice-onnx" / "sense-voice-encoder-int8.onnx",
-            models_root / "sensevoice-onnx" / "chn_jpn_yue_eng_ko_spectok.bpe.model",
-        ],
-        "qwen3-asr": qwen3_required_paths(models_root),
-        "hymt2": list((models_root / "hymt2").glob("*.gguf")),
+def _model_status(models_root: Path, *, external_mt_ready: bool | None = None) -> dict[str, dict[str, Any]]:
+    from local_inference.model_manager import (
+        HYMT3_DIR_NAME, HYMT3_MODEL_FILE, llama_runtime_required_paths, qwen3_required_paths,
+    )
+
+    qwen_paths = qwen3_required_paths(models_root)
+    mt_paths = [
+        models_root / HYMT3_DIR_NAME / HYMT3_MODEL_FILE, *llama_runtime_required_paths(models_root),
+    ]
+    asr_missing = [str(path) for path in qwen_paths if not path.is_file()]
+    if external_mt_ready is None:
+        mt_missing = [str(path) for path in mt_paths if not path.is_file()]
+    else:
+        mt_missing = [] if external_mt_ready else ["llama-server"]
+    return {
+        "qwen3-asr": {"ready": not asr_missing, "missing": asr_missing},
+        MODEL_KIND: {"ready": not mt_missing, "missing": mt_missing, "model": HYMT3_MODEL_FILE},
     }
-    result: dict[str, dict[str, Any]] = {}
-    for name, paths in expected.items():
-        missing = [str(path) for path in paths if not path.is_file()]
-        if name == "hymt2" and not paths:
-            missing = [str(models_root / "hymt2" / "*.gguf")]
-        result[name] = {"ready": not missing, "missing": missing}
-    return result
-
-
-@dataclass
-class ASRSessionState:
-    context: str = ""
-    draft_tokens: list[int] = field(default_factory=list)
 
 
 class ASREngineManager:
-    def __init__(self, models_root: Path, *, qwen_workers: int, qwen_batch_wait_ms: float) -> None:
-        self.models_root = models_root
-        self._sensevoice: Any | None = None
-        self._sensevoice_lock = asyncio.Lock()
+    def __init__(self, *, use_microbatch: bool, qwen_workers: int, qwen_batch_wait_ms: float) -> None:
+        self._use_microbatch = use_microbatch
         self._qwen_workers = max(1, int(qwen_workers))
         self._qwen_load_lock = asyncio.Lock()
-        self._qwen_loaded = False
+        self._qwen_run_lock = asyncio.Lock()
+        self._qwen_base: Any | None = None
         self._qwen_scheduler: Any | None = None
         self._qwen_batch_wait_ms = max(0.0, float(qwen_batch_wait_ms))
-
-    @staticmethod
-    def _load_sensevoice():
-        from local_inference.asr_sensevoice import SenseVoiceEngine
-        return SenseVoiceEngine()
 
     @staticmethod
     def _load_qwen_base():
@@ -147,24 +120,22 @@ class ASREngineManager:
         return Qwen3ASREngine(corpus_text=None)
 
     async def _ensure_qwen_pool(self) -> None:
-        if self._qwen_loaded:
+        if self._qwen_base is not None:
             return
         async with self._qwen_load_lock:
-            if self._qwen_loaded:
+            if self._qwen_base is not None:
                 return
             base = await asyncio.to_thread(self._load_qwen_base)
-            from local_inference.qwen_microbatch import QwenDynamicBatchScheduler, QwenMicroBatchEngine
-            n_ctx = int(getattr(__import__("config"), "LOCAL_QWEN_ASR_N_CTX", 2048))
-            engine = await asyncio.to_thread(
-                QwenMicroBatchEngine,
-                base,
-                max_sequences=self._qwen_workers,
-                n_ctx_per_sequence=n_ctx,
-            )
-            self._qwen_scheduler = QwenDynamicBatchScheduler(
-                engine, max_wait_ms=self._qwen_batch_wait_ms,
-            )
-            self._qwen_loaded = True
+            if self._use_microbatch:
+                import config
+                from local_inference.qwen_microbatch import QwenDynamicBatchScheduler, QwenMicroBatchEngine
+
+                engine = await asyncio.to_thread(
+                    QwenMicroBatchEngine, base, max_sequences=self._qwen_workers,
+                    n_ctx_per_sequence=config.LOCAL_QWEN_ASR_N_CTX,
+                )
+                self._qwen_scheduler = QwenDynamicBatchScheduler(engine, max_wait_ms=self._qwen_batch_wait_ms)
+            self._qwen_base = base
 
     async def transcribe(
         self,
@@ -174,22 +145,11 @@ class ASREngineManager:
         payload: dict[str, Any],
     ) -> tuple[dict[str, Any] | None, str, dict[str, float | int]]:
         queued_at = asyncio.get_running_loop().time()
-        if name == "sensevoice":
-            async with self._sensevoice_lock:
-                if self._sensevoice is None:
-                    self._sensevoice = await asyncio.to_thread(self._load_sensevoice)
-                self._sensevoice.set_language(str(payload.get("language") or "auto"))
-                started_at = asyncio.get_running_loop().time()
-                result = await asyncio.to_thread(self._sensevoice.transcribe, audio)
-                return result, "", {
-                    "queue_ms": round((started_at - queued_at) * 1000, 3),
-                    "run_ms": round((asyncio.get_running_loop().time() - started_at) * 1000, 3),
-                    "workers": 1,
-                }
-
         if name != "qwen3-asr":
             raise ValueError(f"unknown ASR engine: {name}")
         await self._ensure_qwen_pool()
+        if not self._use_microbatch:
+            return await self._transcribe_single(state, audio, payload, queued_at)
         from local_inference.qwen_microbatch import QwenBatchInput
         if self._qwen_scheduler is None:  # defensive; _ensure_qwen_pool sets it atomically
             raise RuntimeError("Qwen microbatch scheduler failed to initialize")
@@ -207,200 +167,147 @@ class ASREngineManager:
         timing["queue_ms"] = round(max(0.0, total_ms - float(timing.get("run_ms", 0.0))), 3)
         return result, state.context, timing
 
+    async def _transcribe_single(self, state, audio, payload, queued_at):
+        engine = self._qwen_base
 
-class HyMT2Backend:
-    def __init__(self, url: str, max_new_tokens: int) -> None:
-        self.url = url
-        self.max_new_tokens = max_new_tokens
+        def transcribe():
+            engine.set_language(str(payload.get("language") or "auto"))
+            engine.set_corpus_text(str(payload.get("corpus_text") or ""))
+            engine.set_context(str(payload.get("context") or state.context))
+            # The model and context are shared, but speculative drafts are session state.
+            engine._draft_tokens = [] if payload.get("reset_draft") else list(state.draft_tokens)
+            result = engine.transcribe(audio, update_context=bool(payload.get("update_context", True)))
+            state.context = engine.context
+            state.draft_tokens = list(engine._draft_tokens)
+            return result
 
-    async def complete(self, prompt: str, repeat_penalty: float = 1.0, max_new_tokens: int = 0) -> str:
-        body = json.dumps({
-            "prompt": CHAT_PREFIX + prompt + CHAT_SUFFIX,
-            "n_predict": max(self.max_new_tokens, max_new_tokens),
-            "repeat_penalty": repeat_penalty,
-            "temperature": 0,
-            "cache_prompt": True,
-        }).encode("utf-8")
-
-        def call() -> dict[str, Any]:
-            request = urllib.request.Request(
-                self.url, data=body, headers={"Content-Type": "application/json"}
-            )
-            with urllib.request.urlopen(request, timeout=600) as response:
-                return json.loads(response.read().decode("utf-8"))
-
-        data = await asyncio.to_thread(call)
-        return _normalize_hypothesis(str(data.get("content") or ""))
-
-
-def _normalize_hypothesis(text: str) -> str:
-    text = text.strip()
-    for prefix in ("Translation:", "翻译：", "译文："):
-        if text.startswith(prefix):
-            text = text[len(prefix):].strip()
-    return "" if text in {"<WAIT>", "<EMPTY>", "WAIT"} else text
+        async with self._qwen_run_lock:
+            clock = asyncio.get_running_loop().time
+            started_at = clock()
+            result = await asyncio.to_thread(transcribe)
+            return result, state.context, {
+                "queue_ms": round((started_at - queued_at) * 1000, 3),
+                "run_ms": round((clock() - started_at) * 1000, 3),
+                "workers": 1,
+            }
 
 
-def _source_text(payload: dict[str, Any]) -> str:
-    explicit = payload.get("source")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    rows = list(payload.get("words") or []) + list((payload.get("tail") or {}).get("words") or [])
-    return "".join(str(row[0]) for row in rows if isinstance(row, list) and row).strip()
+def make_auth_process_request(token: str):
+    if not token:
+        return None
 
-
-def _source_history(items: Any, limit: int) -> list[list[str]]:
-    from local_inference.hymt_prompt import trained_history
-    return trained_history(items, limit)
-
-
-def _translation_prompt(payload: dict[str, Any], source: str, history_limit: int) -> str:
-    # Imported after configure_runtime() adds the deployed runtime to sys.path.
-    from local_inference.hymt_prompt import render_trained_prompt
-    source_lang = str(payload.get("source_lang") or "en").lower()
-    target_lang = str(payload.get("target_lang") or "zh").lower()
-    return render_trained_prompt(
-        source_name=_language_name(source_lang),
-        target_name=_language_name(target_lang),
-        history=_source_history(payload.get("history"), history_limit),
-        previous_source=str(payload.get("previous_source") or ""),
-        previous_translation=str(payload.get("previous_translation") or ""),
-        current_source=source,
-    )
-
-
-async def handle_asr(websocket, init: dict[str, Any], manager: ASREngineManager) -> None:
-    engine = str(init.get("engine") or "")
-    if engine not in ASR_ENGINES:
-        await websocket.send(json.dumps({"type": "error", "code": "unsupported_engine"}))
-        return
-    state = ASRSessionState()
-    await websocket.send(json.dumps({
-        "type": "init_ok", "service": "asr", "protocol_version": PROTOCOL_VERSION,
-        "engine": engine, "sample_rate": 16000,
-    }))
-    async for raw in websocket:
-        try:
-            payload = json.loads(raw)
-            if payload.get("type") != "transcribe":
-                raise ValueError("transcribe_required")
-            if payload.get("audio_format") != "f32le" or int(payload.get("sample_rate") or 0) != 16000:
-                raise ValueError("unsupported_audio_format")
-            audio = np.frombuffer(base64.b64decode(payload.get("audio_base64") or ""), dtype="<f4").copy()
-            result, context, timing = await manager.transcribe(engine, state, audio, payload)
-            await websocket.send(json.dumps({
-                "type": "recognition", "request_id": payload.get("request_id"),
-                "engine": engine, "result": result, "context": context, "timing": timing,
-            }, ensure_ascii=False))
-        except Exception as exc:
-            await websocket.send(json.dumps({
-                "type": "error", "code": "asr_request_failed", "message": str(exc),
-            }, ensure_ascii=False))
-
-
-async def _translate(backend: HyMT2Backend, prompt: str, source: str) -> str:
-    from local_inference.repetition_guard import RETRY_REPEAT_PENALTY, is_runaway, max_translation_tokens
-
-    max_new_tokens = max_translation_tokens(source)
-    translation = await backend.complete(prompt, max_new_tokens=max_new_tokens)
-    if is_runaway(translation, source):
-        # One retry with a mild penalty; a second runaway is returned as it is.
-        translation = await backend.complete(
-            prompt, repeat_penalty=RETRY_REPEAT_PENALTY, max_new_tokens=max_new_tokens
+    def check(connection, request):
+        url = urlsplit(request.path)
+        query_tokens = parse_qs(url.query).get("token", [])
+        supplied = url.path.removeprefix("/s/") if url.path.startswith("/s/") else (
+            query_tokens[0] if len(query_tokens) == 1 else ""
         )
-    return translation
+        if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        return None
+
+    return check
 
 
-async def handle_hymt2(
-    websocket, init: dict[str, Any], backend: HyMT2Backend, history_limit: int
-) -> None:
-    source_lang = str(init.get("source_lang") or "en").lower()
-    target_lang = str(init.get("target_lang") or "zh").lower()
-    await websocket.send(json.dumps({
-        "type": "init_ok", "service": "hymt2", "protocol_version": PROTOCOL_VERSION,
-        "direction": f"{source_lang}->{target_lang}",
-        "model": "Hy-MT2-1.8B-StreamRevise-v4-Q4_K_M",
-        "hypothesis_mode": "sentence_revision", "source_token_join_mode": "verbatim",
-        "prompt_mode": "standard",
-    }))
-    async for raw in websocket:
+def make_connection_handler(models_status, manager, hymt):
+    async def connection(websocket) -> None:
+        async def reply(payload):
+            await websocket.send(json.dumps(payload, ensure_ascii=False))
+
         try:
-            payload = json.loads(raw)
-            if payload.get("type") != "update":
-                raise ValueError("update_required")
-            source = _source_text(payload)
-            translation = await _translate(backend, _translation_prompt(payload, source, history_limit), source)
-            from local_inference.hymt_prompt import source_was_cut
-            previous = str(payload.get("previous_translation") or "")
-            if source_was_cut(str(payload.get("previous_source") or ""), source):
-                previous = ""
-            is_final = bool(payload.get("is_final"))
-            await websocket.send(json.dumps({
-                "type": "translation", "seq": payload.get("seq"),
-                "source_lang": str(payload.get("source_lang") or source_lang).lower(),
-                "target_lang": str(payload.get("target_lang") or target_lang).lower(),
-                "committed_text": translation or previous, "committed_delta": "",
-                "buffer_text": "", "covered_source_units": len(source),
-                "stop_reason": "final" if is_final else ("revision" if translation else "wait"),
-                "final": is_final,
-            }, ensure_ascii=False))
+            raw = await asyncio.wait_for(websocket.recv(), timeout=10)
+            init = json.loads(raw) if isinstance(raw, str) else None
+            if not isinstance(init, dict):
+                await reply({"type": "error", "code": "init_required"})
+                return
+            if init.get("protocol_version") != PROTOCOL_VERSION:
+                await reply({"type": "error", "code": "unsupported_protocol",
+                             "message": "Yakutan remote inference requires protocol v2"})
+                return
+
+            status = await asyncio.to_thread(models_status)
+            if init.get("type") == "health":
+                await reply({
+                    "type": "health_ok",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "service": STREAM_SERVICE,
+                    "audio_encoding": REQUIRED_AUDIO_ENCODING,
+                    "translation_model": MODEL_KIND,
+                    "text_translation": True,
+                    "ready": all(item["ready"] for item in status.values()),
+                    "models": status,
+                    "hostname": socket.gethostname(),
+                })
+                return
+            if init.get("type") != "init":
+                await reply({"type": "error", "code": "init_required"})
+                return
+
+            service = init.get("service")
+            if service == STREAM_SERVICE:
+                if not status["qwen3-asr"]["ready"]:
+                    await reply({"type": "error", "code": "model_not_ready", "message": "Qwen3-ASR is not ready"})
+                    return
+                if init.get("machine_translation", True) and not status[MODEL_KIND]["ready"]:
+                    await reply({"type": "error", "code": "model_not_ready", "message": "Hy-MT3 is not ready"})
+                    return
+                await handle_subtitle_stream(websocket, init, asr_manager=manager, hymt_backend=hymt)
+            elif service == TEXT_SERVICE:
+                if not status[MODEL_KIND]["ready"]:
+                    await reply({"type": "error", "code": "model_not_ready", "message": "Hy-MT3 is not ready"})
+                    return
+                await handle_text_translation(websocket, hymt)
+            else:
+                await reply({"type": "error", "code": "unsupported_service"})
+        except ConnectionClosed:
+            return
+        except (TypeError, ValueError, TimeoutError):
+            await reply({"type": "error", "code": "invalid_message"})
         except Exception as exc:
-            await websocket.send(json.dumps({
-                "type": "error", "code": "hymt2_request_failed", "message": str(exc),
-            }, ensure_ascii=False))
+            logger.exception("Remote inference connection failed")
+            await reply({"type": "error", "code": "connection_failed", "message": str(exc)})
+
+    return connection
 
 
 async def main() -> None:
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout)
     args = parse_args()
-    runtime_root = _require_dir(args.runtime_root, "runtime root")
     models_root = _require_dir(args.models_root, "models root")
-    configure_runtime(runtime_root, models_root)
-    status = _model_status(models_root)
-    manager = ASREngineManager(
-        models_root,
-        qwen_workers=args.qwen_workers,
-        qwen_batch_wait_ms=args.qwen_batch_wait_ms,
-    )
-    hymt2 = HyMT2Backend(args.llama_url, args.hymt2_max_new_tokens)
+    configure_runtime(_require_dir(args.runtime_root, "runtime root"), models_root)
+    missing = check_stream_dependencies()
+    if missing:
+        raise SystemExit("Missing remote v2 dependencies: " + ", ".join(missing))
 
-    async def connection(websocket) -> None:
+    manager = ASREngineManager(use_microbatch=args.microbatch, qwen_workers=args.qwen_workers,
+                               qwen_batch_wait_ms=args.qwen_batch_wait_ms)
+    hymt = HyMTBackend(args.llama_url, args.device)
+
+    def status():
+        return _model_status(models_root, external_mt_ready=hymt.external_ready())
+
+    if args.warmup:
+        ready = await asyncio.to_thread(status)
         try:
-            raw = await websocket.recv()
-            message = json.loads(raw)
-            if message.get("type") == "health":
-                await websocket.send(json.dumps({
-                    "type": "health_ok", "protocol_version": PROTOCOL_VERSION,
-                    "ready": all(row["ready"] for row in status.values()),
-                    "models": status, "hostname": socket.gethostname(),
-                }))
-                return
-            if message.get("type") != "init":
-                await websocket.send(json.dumps({"type": "error", "code": "init_required"}))
-                return
-            service = str(message.get("service") or "hymt2")
-            if service == "asr":
-                await handle_asr(websocket, message, manager)
-            elif service == "hymt2":
-                await handle_hymt2(websocket, message, hymt2, args.history_limit)
-            else:
-                await websocket.send(json.dumps({"type": "error", "code": "unsupported_service"}))
-        except Exception as exc:
-            try:
-                await websocket.send(json.dumps({
-                    "type": "error", "code": "connection_failed", "message": str(exc),
-                }, ensure_ascii=False))
-            except Exception:
-                pass
+            if ready["qwen3-asr"]["ready"]:
+                for duration in (1, 6):
+                    await manager.transcribe("qwen3-asr", ASRSessionState(),
+                                             np.zeros(16000 * duration, dtype=np.float32), {})
+        except Exception:
+            logger.exception("Qwen3-ASR warmup failed")
+        try:
+            if ready[MODEL_KIND]["ready"]:
+                await hymt.translate("你好。", "en", is_partial=False, history=[], previous_translation="")
+        except Exception:
+            logger.exception("Hy-MT3 warmup failed")
 
-    async with serve(
-        connection, args.host, args.port, max_size=args.max_message_bytes,
-        ping_interval=20, ping_timeout=20,
-    ):
-        print(json.dumps({
-            "ready": True, "host": args.host, "port": args.port,
-            "models": status, "hostname": socket.gethostname(),
-        }), flush=True)
-        await asyncio.Future()
+    try:
+        async with serve(make_connection_handler(status, manager, hymt), args.host, args.port,
+                         max_size=args.max_message_bytes, process_request=make_auth_process_request(args.auth_token)):
+            logger.info("Yakutan protocol v2 listening on %s:%s", args.host, args.port)
+            await asyncio.Future()
+    finally:
+        await asyncio.to_thread(hymt.close)
 
 
 if __name__ == "__main__":

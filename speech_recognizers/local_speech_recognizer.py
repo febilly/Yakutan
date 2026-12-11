@@ -42,11 +42,16 @@ class LocalSpeechRecognizer(SpeechRecognizer):
         sample_rate: int = 16000,
         source_language: str = "auto",
         corpus_text: str | None = None,
+        *,
+        engine_factory=None,
+        vad_settings: dict | None = None,
     ) -> None:
         self._callback = callback
         self._sample_rate = sample_rate
         self._source_language = source_language
-        self._engine_name = getattr(config, "LOCAL_INFERENCE_ENGINE", "sensevoice")
+        self._engine_name = "qwen3-asr"
+        self._engine_factory = engine_factory
+        self._vad_settings = vad_settings or {}
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
         self._worker: threading.Thread | None = None
         self._asr_executor: ThreadPoolExecutor | None = None
@@ -82,7 +87,7 @@ class LocalSpeechRecognizer(SpeechRecognizer):
         self._corpus_text = (corpus_text or "").strip()
 
     def _input_cap_samples(self) -> int:
-        sec = float(getattr(config, "LOCAL_VAD_MAX_SPEECH_DURATION", 30.0))
+        sec = float(self._vad_settings.get("max_speech_duration", config.LOCAL_VAD_MAX_SPEECH_DURATION))
         sec = max(1.0, sec)
         return int(sec * LOCAL_VAD_SAMPLE_RATE)
 
@@ -108,6 +113,7 @@ class LocalSpeechRecognizer(SpeechRecognizer):
                     float(getattr(config, "LOCAL_VAD_SILENCE_DURATION", 0.8))
                 ),
                 "pre_speech_duration": float(getattr(config, "VAD_PRE_SPEECH_DURATION", 0.5)),
+                **self._vad_settings,
             }
         )
         return vad
@@ -115,18 +121,11 @@ class LocalSpeechRecognizer(SpeechRecognizer):
     def _ensure_engine(self):
         if self._engine is not None:
             return self._engine
-        remote = (
-            getattr(config, "LOCAL_INFERENCE_BACKEND", "local") == "remote"
-        )
         if not is_silero_cached():
             raise RuntimeError(
-                "本地 VAD（Silero ONNX）未就绪。远端推理仍需要本机 VAD 做实时音频切段。"
+                "本地 VAD（Silero ONNX）未就绪。"
             )
-        if not remote and not is_asr_cached(self._engine_name):
-            if not is_silero_cached():
-                raise RuntimeError(
-                    "本地 VAD（Silero ONNX）未就绪。请在「本地音频识别」中点击下载，或检查 local_inference/models 下是否有 silero_vad。"
-                )
+        if self._engine_factory is None and not is_asr_cached(self._engine_name):
             if is_asr_models_ready(self._engine_name) and get_engine_runtime_issues(
                 self._engine_name
             ):
@@ -138,27 +137,12 @@ class LocalSpeechRecognizer(SpeechRecognizer):
                 f"本地识别主模型未就绪。请在「本地音频识别」中点击下载 {self._engine_name} 所需资源。"
             )
 
-        if remote:
-            from local_inference.remote_client import RemoteASREngine
-
-            engine = RemoteASREngine(
-                self._engine_name,
-                getattr(config, "LOCAL_INFERENCE_SERVER_URL", ""),
-                timeout=float(getattr(
-                    config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 60,
-                )),
-                corpus_text=build_asr_context_text(self._corpus_text) or None,
-            )
-        elif self._engine_name == "sensevoice":
-            from local_inference.asr_sensevoice import SenseVoiceEngine
-
-            engine = SenseVoiceEngine()
-        elif self._engine_name == "qwen3-asr":
+        if self._engine_factory is None:
             from local_inference.asr_qwen3 import Qwen3ASREngine
 
             engine = Qwen3ASREngine(corpus_text=build_asr_context_text(self._corpus_text) or None)
         else:
-            raise RuntimeError(f"未知的本地识别引擎: {self._engine_name}")
+            engine = self._engine_factory()
 
         engine.set_language(self._source_language or "auto")
         self._engine = engine
@@ -179,7 +163,10 @@ class LocalSpeechRecognizer(SpeechRecognizer):
     def _transcribe(self, audio: np.ndarray, *, is_final: bool = True) -> tuple[str, dict] | None:
         engine = self._ensure_engine()
         if hasattr(engine, "set_corpus_text"):
-            engine.set_corpus_text(build_asr_context_text(self._corpus_text) or None)
+            corpus_text = self._corpus_text if self._engine_factory else build_asr_context_text(self._corpus_text)
+            engine.set_corpus_text(corpus_text or None)
+        if self._engine_factory is not None:
+            engine.set_language(self._source_language or "auto")
         kwargs = {}
         if hasattr(engine, "transcribe") and "update_context" in engine.transcribe.__code__.co_varnames:
             kwargs["update_context"] = is_final
@@ -196,6 +183,10 @@ class LocalSpeechRecognizer(SpeechRecognizer):
         if not text:
             return None
         return text, result
+
+    def update_context(self, *, source_language: str, corpus_text: str) -> None:
+        self._source_language = source_language
+        self._corpus_text = corpus_text
 
     def _on_transcription_done(
         self, future: Future, *, stream_id: int, is_final: bool, voiced_seq: int,

@@ -28,7 +28,7 @@ BAD_PAYLOAD = b"<html>blocked by gateway</html>"
 @pytest.fixture(autouse=True)
 def download_environment(monkeypatch):
     monkeypatch.setattr(mm, "_hf_endpoint_choice", None)
-    monkeypatch.setattr(mm, "HYMT2_SHA256", hashlib.sha256(PAYLOAD).hexdigest())
+    monkeypatch.setattr(mm, "HYMT3_SHA256", hashlib.sha256(PAYLOAD).hexdigest())
     monkeypatch.setattr(mm, "SENSEVOICE_SHA256", {
         name: hashlib.sha256(PAYLOAD).hexdigest() for name in mm.SENSEVOICE_ONNX_FILES
     })
@@ -320,7 +320,7 @@ class TestDownloadHymt2:
 
         mm.download_hymt2()
 
-        assert (tmp_path / mm.HYMT2_DIR_NAME / mm.HYMT2_MODEL_FILE).read_bytes() == PAYLOAD
+        assert (tmp_path / mm.HYMT3_DIR_NAME / mm.HYMT3_MODEL_FILE).read_bytes() == PAYLOAD
 
     def test_reports_every_endpoint_when_all_fail(self, tmp_path, monkeypatch):
         monkeypatch.setattr(mm, "MODELS_DIR", tmp_path)
@@ -345,9 +345,9 @@ class TestDownloadHymt2:
     def test_existing_model_is_not_redownloaded(self, tmp_path, monkeypatch, _stub_runtime):
         monkeypatch.setattr(mm, "MODELS_DIR", tmp_path)
         monkeypatch.setattr(mm, "apply_cache_env", lambda: None)
-        model_dir = tmp_path / mm.HYMT2_DIR_NAME
+        model_dir = tmp_path / mm.HYMT3_DIR_NAME
         model_dir.mkdir()
-        (model_dir / mm.HYMT2_MODEL_FILE).write_bytes(PAYLOAD)
+        (model_dir / mm.HYMT3_MODEL_FILE).write_bytes(PAYLOAD)
 
         def _boom(*args, **kwargs):
             raise AssertionError("已缓存的模型不应再次触发下载")

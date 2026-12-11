@@ -8,4 +8,4 @@ sentencepiece>=0.2.0
 soundfile>=0.12.0
 gguf>=0.18.0
 # CPU ONNX Runtime and NumPy come from requirements.txt.
-# Qwen3-ASR / Hy-MT2 use the separately downloaded llama.cpp Vulkan runtime.
+# Qwen3-ASR / Hy-MT3 use the separately downloaded llama.cpp Vulkan runtime.

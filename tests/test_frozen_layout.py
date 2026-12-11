@@ -56,7 +56,7 @@ print(json.dumps({
         "qwen3_zip": str(mm.MODELS_DIR / "qwen3-asr-1.7b-gguf.zip"),
         "llama_bin": str(mm._qwen_llama_vulkan_user_bin()),
         "llama_zip": str(mm.MODELS_DIR / "llama-cpp-vulkan.zip"),
-        "hymt2": str(mm.MODELS_DIR / mm.HYMT2_DIR_NAME / mm.HYMT2_MODEL_FILE),
+        "hymt2": str(mm.MODELS_DIR / mm.HYMT3_DIR_NAME / mm.HYMT3_MODEL_FILE),
         "hf_home": os.environ["HF_HOME"],
     },
     "bundled": {

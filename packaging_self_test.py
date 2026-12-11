@@ -67,6 +67,14 @@ def main(args: list[str]) -> None:
     ensure_vendor_sources("qwen3-asr")
     importlib.import_module("local_inference.asr_sensevoice")
     importlib.import_module("local_inference.qwen3_asr_mtmd")
+    from local_inference.opus_audio import RawOpusEncoder, RawOpusDecoder
+    encoder, decoder = RawOpusEncoder(), RawOpusDecoder()
+    try:
+        packet, = encoder.encode(bytes(1280))
+        require(len(decoder.decode(packet)) == 1280, "libopus roundtrip failed")
+    finally:
+        encoder.close()
+        decoder.close()
     from local_inference.vendor.sensevoice_onnx.sense_voice_ort_session import OrtInferRuntimeSession
     sensevoice_session = OrtInferRuntimeSession(str(silero_onnx_path()))
     require(sensevoice_session.session.get_providers() == ["CPUExecutionProvider"],

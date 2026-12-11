@@ -19,7 +19,7 @@ if not defined PYTHON_EXE (
 )
 
 rem Unified entry: launcher.py handles dependency/model diagnosis, port check and cleanup.
-rem 0.0.0.0 = accept LAN connections (the service has NO authentication; trusted networks only).
+rem 0.0.0.0 = accept LAN connections (set YAKUTAN_REMOTE_AUTH_TOKEN to require a token).
 "%PYTHON_EXE%" "%~dp0remote_inference_service\launcher.py" --host 0.0.0.0 %*
 
 if errorlevel 1 (

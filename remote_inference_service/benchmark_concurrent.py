@@ -1,234 +1,161 @@
 #!/usr/bin/env python3
-"""Measure one-GPU Qwen ASR + Hy-MT capacity with live-user-like updates.
+"""Measure one-GPU protocol-v2 Opus streaming capacity with live-user-like audio streams.
 
-Each virtual user keeps one ASR and one translation WebSocket open.  It sends a
-partial ASR request at a fixed cadence, retaining Qwen's draft tokens between
-partials, and immediately sends the recognized text (or a stable fallback) to
-Hy-MT.  This is deliberately a *closed-loop* load: a user never has two speech
-updates in flight, which matches the desktop client and makes queue latency
-meaningful.
+Each virtual user opens one ``subtitle_stream`` WebSocket, streams real-time
+40 ms 32 kbps Opus packets from a 16 kHz mono WAV file, and records incoming
+``frame`` / ``final_row`` counts and time-to-first-subtitle / translation.
 
 Run this on the inference host, for example::
 
     python benchmark_concurrent.py --url ws://127.0.0.1:18775 \
-      --audio /tmp/normal-speech.wav --users 16 --duration 45 --interval 2.0
+      --audio /tmp/normal-speech.wav --users 4 --duration 30
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import json
 import statistics
+import sys
 import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
-import numpy as np
 from websockets.asyncio.client import connect
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from local_inference.opus_audio import FRAME_MS, FRAME_SAMPLES, RawOpusEncoder  # noqa: E402
+from local_inference.remote_client import PROTOCOL_VERSION, REQUIRED_AUDIO_ENCODING, STREAM_SERVICE  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="ws://127.0.0.1:18775")
-    parser.add_argument("--audio", required=True, help="16 kHz mono WAV containing ordinary speech")
-    parser.add_argument("--users", type=int, required=True)
-    parser.add_argument("--duration", type=float, default=45.0, help="measurement time after warm-up")
-    parser.add_argument("--interval", type=float, default=2.0, help="seconds between one user's ASR+Hy-MT updates")
-    parser.add_argument("--partial-seconds", type=float, default=2.5)
-    parser.add_argument("--warmup", type=int, default=1, help="per-user requests excluded from results")
+    parser.add_argument("--audio", required=True, help="16 kHz mono signed 16-bit PCM WAV")
+    parser.add_argument("--users", type=int, default=1)
+    parser.add_argument("--duration", type=float, default=30.0)
+    parser.add_argument("--target-lang", default="zh")
     return parser.parse_args()
 
 
-def load_audio(path: str, seconds: float) -> str:
+def load_opus_packets(path: str) -> list[bytes]:
     with wave.open(str(Path(path)), "rb") as wav:
         if wav.getnchannels() != 1 or wav.getframerate() != 16000 or wav.getsampwidth() != 2:
             raise ValueError("audio must be 16 kHz, mono, signed 16-bit PCM WAV")
-        frames = wav.readframes(min(wav.getnframes(), int(seconds * 16000)))
-    pcm = np.frombuffer(frames, dtype="<i2").astype("<f4") / 32768.0
-    if len(pcm) < 16000:
-        raise ValueError("audio must include at least one second of speech")
-    return base64.b64encode(pcm.tobytes()).decode("ascii")
-
-
-def percentile(values: list[float], fraction: float) -> float:
-    if not values:
-        return float("nan")
-    values = sorted(values)
-    return values[min(len(values) - 1, round((len(values) - 1) * fraction))]
+        pcm = wav.readframes(wav.getnframes())
+    if len(pcm) < FRAME_SAMPLES * 2:
+        raise ValueError("audio is shorter than one 40 ms Opus frame")
+    encoder = RawOpusEncoder(16000)
+    try:
+        packets = encoder.encode(pcm)
+        packets.extend(encoder.finish())
+    finally:
+        encoder.close()
+    return packets
 
 
 @dataclass
 class Measurements:
-    asr_e2e_ms: list[float] = field(default_factory=list)
-    asr_queue_ms: list[float] = field(default_factory=list)
-    asr_run_ms: list[float] = field(default_factory=list)
-    asr_batch_sizes: list[int] = field(default_factory=list)
-    hymt_e2e_ms: list[float] = field(default_factory=list)
-    drafted: int = 0
-    accepted: int = 0
-    requests: int = 0
+    first_source_ms: list[float] = field(default_factory=list)
+    first_translation_ms: list[float] = field(default_factory=list)
+    frames: int = 0
+    finals: int = 0
     errors: list[str] = field(default_factory=list)
-
-
-async def init_asr(url: str):
-    ws = await connect(url, max_size=32 * 1024 * 1024)
-    await ws.send(json.dumps({"type": "init", "service": "asr", "engine": "qwen3-asr"}))
-    reply = json.loads(await ws.recv())
-    if reply.get("type") != "init_ok":
-        raise RuntimeError(f"ASR init failed: {reply}")
-    return ws
-
-
-async def init_hymt(url: str):
-    ws = await connect(url, max_size=32 * 1024 * 1024)
-    await ws.send(json.dumps({
-        "type": "init", "service": "hymt2", "source_lang": "en", "target_lang": "zh",
-    }))
-    reply = json.loads(await ws.recv())
-    if reply.get("type") != "init_ok":
-        raise RuntimeError(f"Hy-MT init failed: {reply}")
-    return ws
 
 
 async def virtual_user(
     user_id: int,
     args: argparse.Namespace,
-    audio_base64: str,
-    started: float,
+    packets: list[bytes],
     measurements: Measurements,
 ) -> None:
-    asr = await init_asr(args.url)
-    hymt = await init_hymt(args.url)
-    previous_source = ""
-    previous_translation = ""
-    request_no = 0
     try:
-        # Spread first updates evenly across a cadence interval, then retain a
-        # stable speaking rhythm.  The first request is a normal partial too;
-        # only its lack of a draft makes it a warm-up sample.
-        next_due = started + (user_id % max(1, args.users)) * args.interval / max(1, args.users)
-        while True:
-            now = time.perf_counter()
-            if now >= started + args.duration:
-                return
-            await asyncio.sleep(max(0.0, next_due - now))
-            request_no += 1
-            t0 = time.perf_counter()
-            await asr.send(json.dumps({
-                "type": "transcribe", "request_id": f"{user_id}-{request_no}",
-                "audio_format": "f32le", "sample_rate": 16000, "audio_base64": audio_base64,
-                "language": "en", "update_context": False, "reset_draft": False,
+        async with connect(args.url, max_size=16 * 1024 * 1024) as ws:
+            await ws.send(json.dumps({
+                "type": "init",
+                "protocol_version": PROTOCOL_VERSION,
+                "service": STREAM_SERVICE,
+                "audio_encoding": REQUIRED_AUDIO_ENCODING,
+                "sample_rate": 16000,
+                "frame_ms": FRAME_MS,
+                "source_language": "auto",
+                "translation": "one_way",
+                "translation_target_lang": args.target_lang,
+                "translation_enabled": True,
+                "machine_translation": True,
             }))
-            reply = json.loads(await asr.recv())
-            asr_ms = (time.perf_counter() - t0) * 1000
-            if reply.get("type") != "recognition":
-                raise RuntimeError(f"ASR request failed: {reply}")
-            text = str((reply.get("result") or {}).get("text") or previous_source or "This is a normal spoken sentence.")
-            timing = reply.get("timing") or {}
+            reply = json.loads(await ws.recv())
+            if reply.get("type") != "init_ok":
+                raise RuntimeError(f"init failed: {reply}")
 
-            t1 = time.perf_counter()
-            await hymt.send(json.dumps({
-                "type": "update", "seq": request_no, "source": text,
-                "source_lang": "en", "target_lang": "zh", "is_final": False,
-                "previous_source": previous_source, "previous_translation": previous_translation,
-            }))
-            translated = json.loads(await hymt.recv())
-            hymt_ms = (time.perf_counter() - t1) * 1000
-            if translated.get("type") != "translation":
-                raise RuntimeError(f"Hy-MT request failed: {translated}")
-            previous_source = text
-            previous_translation = str(translated.get("committed_text") or previous_translation)
+            started = time.perf_counter()
+            got_source = False
+            got_translation = False
 
-            if request_no > args.warmup:
-                measurements.asr_e2e_ms.append(asr_ms)
-                measurements.asr_queue_ms.append(float(timing.get("queue_ms", 0.0)))
-                measurements.asr_run_ms.append(float(timing.get("run_ms", 0.0)))
-                measurements.asr_batch_sizes.append(int(timing.get("batch_size", 1)))
-                measurements.hymt_e2e_ms.append(hymt_ms)
-                measurements.drafted += int(timing.get("n_drafted", 0))
-                measurements.accepted += int(timing.get("n_accepted", 0))
-                measurements.requests += 1
-            next_due += args.interval
+            async def receiver() -> None:
+                nonlocal got_source, got_translation
+                async for raw in ws:
+                    if isinstance(raw, (bytes, bytearray)):
+                        continue
+                    msg = json.loads(raw)
+                    msg_type = msg.get("type")
+                    if msg_type == "frame":
+                        measurements.frames += 1
+                        elapsed = (time.perf_counter() - started) * 1000
+                        for row in (msg.get("frame") or {}).get("local_segments") or []:
+                            if not got_source and row.get("source"):
+                                got_source = True
+                                measurements.first_source_ms.append(elapsed)
+                            if not got_translation and row.get("translation"):
+                                got_translation = True
+                                measurements.first_translation_ms.append(elapsed)
+                    elif msg_type == "final_row":
+                        measurements.finals += 1
+                    elif msg_type == "error":
+                        measurements.errors.append(f"user {user_id}: {msg}")
+                    elif msg_type == "stopped":
+                        return
+
+            recv_task = asyncio.create_task(receiver())
+            idx = 0
+            deadline = started + args.duration
+            while time.perf_counter() < deadline:
+                await ws.send(packets[idx % len(packets)])
+                idx += 1
+                await asyncio.sleep(FRAME_MS / 1000.0)
+            await ws.send(json.dumps({"type": "stop"}))
+            await asyncio.wait_for(recv_task, timeout=15.0)
     except Exception as exc:
         measurements.errors.append(f"user {user_id}: {exc}")
-    finally:
-        await asr.close()
-        await hymt.close()
 
 
-async def warm_service(args: argparse.Namespace, audio_base64: str) -> None:
-    """Pay lazy model/context construction before the measurement clock starts."""
-    asr = await init_asr(args.url)
-    hymt = await init_hymt(args.url)
-    try:
-        await asr.send(json.dumps({
-            "type": "transcribe", "request_id": "warmup", "audio_format": "f32le",
-            "sample_rate": 16000, "audio_base64": audio_base64, "language": "en",
-            "update_context": False, "reset_draft": True,
-        }))
-        reply = json.loads(await asr.recv())
-        if reply.get("type") != "recognition":
-            raise RuntimeError(f"ASR warm-up failed: {reply}")
-        text = str((reply.get("result") or {}).get("text") or "This is a normal spoken sentence.")
-        await hymt.send(json.dumps({
-            "type": "update", "seq": 0, "source": text, "source_lang": "en",
-            "target_lang": "zh", "is_final": False,
-        }))
-        reply = json.loads(await hymt.recv())
-        if reply.get("type") != "translation":
-            raise RuntimeError(f"Hy-MT warm-up failed: {reply}")
-    finally:
-        await asr.close()
-        await hymt.close()
-
-
-def summarize(values: list[float]) -> dict[str, float]:
-    return {
-        "p50_ms": round(percentile(values, 0.50), 2),
-        "p95_ms": round(percentile(values, 0.95), 2),
-        "mean_ms": round(statistics.fmean(values), 2) if values else float("nan"),
-    }
-
-
-async def run(args: argparse.Namespace) -> None:
-    if args.users < 1 or args.interval <= 0 or args.duration <= 0:
-        raise ValueError("users, interval and duration must be positive")
-    audio_base64 = load_audio(args.audio, args.partial_seconds)
-    await warm_service(args, audio_base64)
+async def main() -> None:
+    args = parse_args()
+    packets = load_opus_packets(args.audio)
     measurements = Measurements()
-    started = time.perf_counter() + 0.5
-    await asyncio.gather(*[
-        virtual_user(index, args, audio_base64, started, measurements)
-        for index in range(args.users)
-    ])
-    measured_seconds = max(0.001, args.duration - args.warmup * args.interval)
-    report: dict[str, Any] = {
+    await asyncio.gather(
+        *(virtual_user(i, args, packets, measurements) for i in range(args.users))
+    )
+    summary = {
         "users": args.users,
-        "update_interval_s": args.interval,
-        "audio_partial_seconds": args.partial_seconds,
-        "measured_requests": measurements.requests,
-        "asr_updates_per_s": round(measurements.requests / measured_seconds, 3),
-        "asr_e2e": summarize(measurements.asr_e2e_ms),
-        "asr_server_queue": summarize(measurements.asr_queue_ms),
-        "asr_server_run": summarize(measurements.asr_run_ms),
-        "asr_microbatch": {
-            "p50": percentile([float(value) for value in measurements.asr_batch_sizes], 0.50),
-            "p95": percentile([float(value) for value in measurements.asr_batch_sizes], 0.95),
-            "max": max(measurements.asr_batch_sizes, default=0),
-        },
-        "hymt_e2e": summarize(measurements.hymt_e2e_ms),
-        "draft_tokens": measurements.drafted,
-        "accepted_draft_tokens": measurements.accepted,
-        "draft_accept_rate": round(measurements.accepted / measurements.drafted, 4)
-        if measurements.drafted else None,
-        "errors": measurements.errors,
+        "duration_s": args.duration,
+        "frames": measurements.frames,
+        "finals": measurements.finals,
+        "first_source_ms_median": round(statistics.median(measurements.first_source_ms), 1)
+        if measurements.first_source_ms else None,
+        "first_translation_ms_median": round(statistics.median(measurements.first_translation_ms), 1)
+        if measurements.first_translation_ms else None,
+        "errors": measurements.errors[:10],
     }
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if measurements.errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    asyncio.run(run(parse_args()))
+    asyncio.run(main())

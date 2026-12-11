@@ -100,19 +100,17 @@ let localInferenceStatus = {
 function updateLocalInferenceEngineHint() {
     const el = document.getElementById('local-inference-engine-hint');
     const nameEl = document.getElementById('local-inference-engine-name');
-    const engine = document.getElementById('local-inference-engine')?.value || 'sensevoice';
     if (!el) return;
     if (!isLocalInferenceUiEnabled()) {
         el.textContent = '';
         return;
     }
     const t = window.i18n ? window.i18n.t : (key) => key;
-    const suffix = engine === 'qwen3-asr' ? 'qwen3' : 'sensevoice';
-    el.textContent = t(`localInference.engine.${suffix}Hint`);
-    el.setAttribute('data-i18n', `localInference.engine.${suffix}Hint`);
+    el.textContent = t(`localInference.engine.qwen3Hint`);
+    el.setAttribute('data-i18n', `localInference.engine.qwen3Hint`);
     if (nameEl) {
-        nameEl.textContent = t(`localInference.engine.${suffix}Name`);
-        nameEl.setAttribute('data-i18n', `localInference.engine.${suffix}Name`);
+        nameEl.textContent = t(`localInference.engine.qwen3Name`);
+        nameEl.setAttribute('data-i18n', `localInference.engine.qwen3Name`);
     }
 }
 
@@ -137,9 +135,8 @@ function updateQwen3ModelPlacement() {
     const box = document.getElementById('local-qwen3-vram');
     const vramGroup = document.getElementById('local-qwen3-vram-group');
     const encoderGroup = document.getElementById('local-encoder-device-group');
-    const isQwen3 = (document.getElementById('local-inference-engine')?.value || '') === 'qwen3-asr';
     const remote = (document.getElementById('local-inference-backend')?.value || 'local') === 'remote';
-    const show = isQwen3 && isLocalInferenceUiEnabled() && !remote;
+    const show = isLocalInferenceUiEnabled() && !remote;
 
     if (encoderGroup) encoderGroup.style.display = show ? '' : 'none';
     if (vramGroup) vramGroup.style.display = show ? '' : 'none';
@@ -279,15 +276,6 @@ function renderDeviceOptions() {
 
         setDeviceSelectValue(select, resolveStoredDevice(previous));
     }
-    updateLocalInferenceDeviceState();
-}
-
-/** SenseVoice 固定 CPU，选它时禁用 ASR 的设备下拉框。 */
-function updateLocalInferenceDeviceState() {
-    const select = document.getElementById('local-inference-device');
-    if (!select) return;
-    const engine = document.getElementById('local-inference-engine')?.value || 'sensevoice';
-    select.disabled = engine !== 'qwen3-asr';
 }
 
 async function loadLocalModelDevices() {
@@ -308,7 +296,7 @@ async function loadLocalModelDevices() {
 
 function getLocalInferenceConfigFromForm() {
     return {
-        engine: document.getElementById('local-inference-engine')?.value || 'sensevoice',
+        engine: 'qwen3-asr',
         backend: document.getElementById('local-inference-backend')?.value || 'local',
         server_url: (document.getElementById('local-inference-server-url')?.value || '').trim(),
         device: getDeviceSelectValue('local-inference-device'),
@@ -326,9 +314,6 @@ function getLocalInferenceConfigFromForm() {
 
 function applyLocalInferenceConfig(config) {
     if (!config) return;
-    if (document.getElementById('local-inference-engine')) {
-        document.getElementById('local-inference-engine').value = config.engine || 'sensevoice';
-    }
     if (document.getElementById('local-inference-backend')) {
         document.getElementById('local-inference-backend').value = config.backend || 'local';
     }
@@ -362,7 +347,6 @@ function applyLocalInferenceConfig(config) {
             (config.incremental_fallback_interval ?? 4.0) * 1000;
     }
     updateLocalInferenceEngineHint();
-    updateLocalInferenceDeviceState();
     updateLocalInferenceExecutionMode();
 }
 
@@ -370,11 +354,12 @@ function updateLocalInferenceExecutionMode() {
     const remote = (document.getElementById('local-inference-backend')?.value || 'local') === 'remote';
     const serverGroup = document.getElementById('local-inference-server-group');
     if (serverGroup) serverGroup.style.display = remote ? '' : 'none';
-    for (const id of ['local-inference-device', 'local-encoder-device', 'hymt2-local-device']) {
+    for (const id of ['local-inference-device', 'local-encoder-device', 'hymt2-local-device',
+        'local-incremental-asr', 'local-incremental-trigger-silence',
+        'local-incremental-min-interval', 'local-incremental-fallback-interval']) {
         const element = document.getElementById(id);
         if (!element) continue;
-        element.disabled = remote || (id === 'local-inference-device'
-            && (document.getElementById('local-inference-engine')?.value || '') !== 'qwen3-asr');
+        element.disabled = remote;
     }
     for (const id of ['local-inference-download-btn', 'local-hymt2-download-btn']) {
         const button = document.getElementById(id);
@@ -599,13 +584,13 @@ function renderLocalInferenceStatus(payload) {
     const button = document.getElementById('local-inference-download-btn');
     const badge = document.getElementById('local-inference-badge');
     const t = window.i18n ? window.i18n.t : (key) => key;
-    const engine = document.getElementById('local-inference-engine')?.value || 'sensevoice';
+    const engine = 'qwen3-asr';
     const engineStatus = payload?.engines?.[engine] || payload?.models?.asr?.[engine];
     const wasRunning = localInferenceStatus.running;
     localInferenceStatus = payload?.download || localInferenceStatus;
     syncDownloadPolling(wasRunning, localInferenceStatus.running);
 
-    // 下载状态只画在正在下载的那张卡片上：ASR 卡片认当前选中的引擎，Hy-MT2 卡片认 'hymt2'
+    // 下载状态只画在正在下载的那张卡片上：ASR 卡片认当前选中的引擎，Hy-MT3 卡片认 'hymt2'
     const downloadingThisEngine = localInferenceStatus.running
         && localInferenceStatus.engine === engine;
 
@@ -645,7 +630,7 @@ function renderLocalInferenceStatus(payload) {
         }
     }
 
-    // 渲染 Hy-MT2 本地模型状态：完整管理在「本地模型」卡片，翻译API设置里只显示一行简要状态
+    // 渲染 Hy-MT3 本地模型状态：完整管理在「本地模型」卡片，翻译API设置里只显示一行简要状态
     const hymt2Status = payload?.hymt2 || payload?.models?.translation?.hymt2;
     const hymt2Badge = document.getElementById('local-hymt2-badge');
     const hymt2CardStatusBox = document.getElementById('local-hymt2-status-box');
@@ -719,7 +704,7 @@ async function downloadHymt2Model() {
         showMessage(t('msg.localInferenceDownloadStarted'), 'success');
         await refreshLocalInferenceStatus();
     } catch (error) {
-        console.error('下载本地 Hy-MT2 失败:', error);
+        console.error('下载本地 Hy-MT3 失败:', error);
         showMessage(t('msg.localInferenceDownloadFailed') + ': ' + error.message, 'error');
     } finally {
         if (button) button.disabled = false;
@@ -727,7 +712,7 @@ async function downloadHymt2Model() {
 }
 
 /**
- * 同步 Hy-MT2 接入方式对应的子分组显示。
+ * 同步 Hy-MT3 接入方式对应的子分组显示。
  *
  * persist 仅在用户手动改动下拉框时为 true；配置加载/回填阶段必须传 false，否则一次
  * 页面刷新就会被记成「用户编辑」，让本地配置在与后端对账时无条件覆盖服务器。
@@ -843,13 +828,7 @@ function updateLocalInferenceUiVisibility() {
 
 function onLocalInferenceSettingChange(changedElement = null) {
     if (!isLocalInferenceUiEnabled()) return;
-    if (changedElement && changedElement.id === 'local-inference-engine') {
-        updateLocalInferenceEngineHint();
-        updateLocalInferenceDeviceState();
-        void refreshLocalInferenceStatus();
-    }
-    // 引擎/运行位置/编码器位置任一变化都会改变显存分布，重画那张分项表
-    if (changedElement && ['local-inference-engine', 'local-inference-device',
+    if (changedElement && ['local-inference-device',
         'local-encoder-device', 'local-inference-backend'].includes(changedElement.id)) {
         updateQwen3ModelPlacement();
     }
@@ -1774,7 +1753,7 @@ const modelStreamingPreferences = {
     hymt2: true,
 };
 
-/** 同步「流式翻译模式」分组：普通 LLM 及 Hy-MT2 显示开关；混合模式固定流式，不显示开关。切换时恢复各自保存的流式偏好。 */
+/** 同步「流式翻译模式」分组：普通 LLM 及 Hy-MT3 显示开关；混合模式固定流式，不显示开关。切换时恢复各自保存的流式偏好。 */
 function updateOpenRouterStreamingUi() {
     const apiSelect = document.getElementById('translation-api-type');
     const streamingModeGroup = document.getElementById('openrouter-streaming-mode-group');
@@ -1817,7 +1796,7 @@ function updateOpenRouterStreamingUi() {
     updateLLMStreamingPromoState();
 }
 
-/** 同步「Hy-MT2」设置分组（WebSocket 地址与本地推理切换）的显示。 */
+/** 同步「Hy-MT3」设置分组（WebSocket 地址与本地推理切换）的显示。 */
 function updateHymt2SettingsVisibility(apiType = null) {
     const actualApiType = apiType || (document.getElementById('translation-api-type')
         ? document.getElementById('translation-api-type').value
@@ -3067,7 +3046,7 @@ function loadConfigFromLocalStorage() {
                     modelStreamingPreferences.hymt2 = config.translation.translate_partial_results ?? true;
                 }
 
-                // 处理 LLM 流式模式及 Hy-MT2
+                // 处理 LLM 流式模式及 Hy-MT3
                 if (apiType === 'openrouter_streaming') {
                     document.getElementById('translation-api-type').value = 'openrouter';
                     document.getElementById('openrouter-streaming-mode').checked = true;
@@ -3354,7 +3333,7 @@ function loadDefaultConfig() {
 
     if (isLocalInferenceUiEnabled()) {
         applyLocalInferenceConfig({
-            engine: 'sensevoice',
+            engine: 'qwen3-asr',
             device: getDefaultDeviceValue(),
             incremental_asr: true,
             incremental_trigger_silence: 0.01,
@@ -4328,10 +4307,12 @@ async function startService() {
             }
             const localResponse = await fetch(`${API_BASE}/local-inference/status`);
             const localPayload = await localResponse.json();
-            const localEngine = document.getElementById('local-inference-engine')?.value || 'sensevoice';
+            const localEngine = 'qwen3-asr';
             const engineStatus = localPayload?.engines?.[localEngine];
             if (!engineStatus || !engineStatus.ready) {
-                if (!engineStatus) {
+                if (localPayload?.backend === 'remote' && localPayload.remote?.error) {
+                    showMessage('❌ ' + localPayload.remote.error, 'error');
+                } else if (!engineStatus) {
                     showMessage('❌ ' + t('msg.localInferenceNotReady'), 'error');
                 } else if (engineStatus.model_cached && Array.isArray(engineStatus.runtime_issues) && engineStatus.runtime_issues.length) {
                     showMessage(

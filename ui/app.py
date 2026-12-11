@@ -231,7 +231,7 @@ def _get_feature_flags() -> dict:
 
 def _local_inference_config_dict() -> dict:
     return {
-        'engine': getattr(config, 'LOCAL_INFERENCE_ENGINE', 'sensevoice'),
+        'engine': 'qwen3-asr',
         'backend': config.sanitize_local_inference_backend(
             getattr(config, 'LOCAL_INFERENCE_BACKEND', 'local')
         ),
@@ -870,11 +870,6 @@ def update_config(config_data):
 
         if is_local_inference_ui_enabled() and (config_data.get('local_inference') or config_data.get('local_asr')):
             local_inference = config_data.get('local_inference') or config_data.get('local_asr')
-            if 'engine' in local_inference:
-                _eng = str(local_inference['engine'] or 'sensevoice')
-                if _eng not in LOCAL_INFERENCE_ENGINES:
-                    _eng = 'sensevoice'
-                config.LOCAL_INFERENCE_ENGINE = _eng
             if 'backend' in local_inference:
                 config.LOCAL_INFERENCE_BACKEND = config.sanitize_local_inference_backend(
                     local_inference['backend']
@@ -883,7 +878,7 @@ def update_config(config_data):
                 config.LOCAL_INFERENCE_SERVER_URL = (
                     str(local_inference['server_url'] or '').strip()
                 )
-            # Hy-MT2 follows the same execution switch and endpoint. Keep the old
+            # Hy-MT3 follows the same execution switch and endpoint. Keep the old
             # fields synchronized for TranslationConfig and older callers.
             if config.LOCAL_INFERENCE_BACKEND == 'remote':
                 config.HYMT2_BACKEND = 'api'
@@ -1087,13 +1082,12 @@ def get_local_inference_status():
     )
     remote_status = None
     if backend == 'remote':
-        from local_inference.remote_client import probe_remote_server
+        from local_inference.remote_client import probe_remote_server, remote_translation_info
 
         remote_status = probe_remote_server(
             getattr(config, 'LOCAL_INFERENCE_SERVER_URL', ''), timeout=5.0
         )
         remote_models = remote_status.get('models') if isinstance(remote_status, dict) else {}
-        vad_ready = is_silero_cached()
         remote_engines = {}
         for engine in LOCAL_INFERENCE_ENGINES:
             row = dict((remote_models or {}).get(engine) or {})
@@ -1101,21 +1095,21 @@ def get_local_inference_status():
                 'engine': engine,
                 'display_name': LOCAL_INFERENCE_DISPLAY_NAMES.get(engine, engine),
                 'model_cached': bool(row.get('ready')),
-                'runtime_issues': [] if remote_status.get('ready') else [
-                    remote_status.get('error') or 'remote service unavailable'
-                ],
-                'ready': bool(remote_status.get('ready') and row.get('ready') and vad_ready),
+                'runtime_issues': [remote_status['error']] if remote_status.get('error') else [],
+                'ready': bool(row.get('ready')),
                 'remote': True,
-                'vad_ready': vad_ready,
             })
             remote_engines[engine] = row
         models_status['asr'] = remote_engines
-        remote_hymt2 = dict((remote_models or {}).get('hymt2') or {})
+        if remote_engines['qwen3-asr']['ready']:
+            models_status['legacy']['can_cleanup'] = True
+        remote_hymt2 = remote_translation_info(remote_status)
         models_status['translation']['hymt2'] = {
             **remote_hymt2,
+            'model_file': remote_hymt2.get('model'),
             'engine': 'hymt2',
             'display_name': LOCAL_INFERENCE_DISPLAY_NAMES.get('hymt2', 'hymt2'),
-            'ready': bool(remote_status.get('ready') and remote_hymt2.get('ready')),
+            'ready': bool(remote_hymt2.get('ready')),
             'remote': True,
         }
     hymt2_status = dict(models_status['translation'].get('hymt2') or {})
@@ -1145,7 +1139,7 @@ def download_local_inference():
         return jsonify({'success': False, 'message': 'Local inference is disabled in this build'}), 404
 
     data = request.json or {}
-    engine = str(data.get('engine') or getattr(config, 'LOCAL_INFERENCE_ENGINE', 'sensevoice'))
+    engine = str(data.get('engine') or 'qwen3-asr')
     valid_engines = set(LOCAL_INFERENCE_ENGINES) | set(LOCAL_MT_ENGINES)
     if engine not in valid_engines:
         return jsonify({'success': False, 'message': f'Unsupported engine: {engine}'}), 400
@@ -1203,13 +1197,17 @@ def cleanup_legacy_local_models():
     if not is_local_inference_build_enabled():
         return jsonify({'success': False, 'message': 'Local inference is disabled in this build'}), 404
     from local_inference.model_manager import is_qwen3_asr_ready, remove_legacy_files
-    # The button is deliberately separate from download/migration. New files must
-    # be present before an explicit user action can remove the previous version.
+    remote_ready = False
+    if config.LOCAL_INFERENCE_BACKEND == 'remote' and not is_qwen3_asr_ready():
+        from local_inference.remote_client import probe_remote_server, remote_readiness_error
+
+        status = probe_remote_server(config.LOCAL_INFERENCE_SERVER_URL, timeout=5.0)
+        remote_ready = not remote_readiness_error(status, translation_enabled=False)
     with local_inference_download_lock:
         if local_inference_download_state.get('running'):
             return jsonify({'success': False, 'message': 'A model download is running'}), 409
-        if not is_qwen3_asr_ready():
-            return jsonify({'success': False, 'message': 'Download the new Qwen3-ASR model and runtime first'}), 409
+        if not remote_ready and not is_qwen3_asr_ready():
+            return jsonify({'success': False, 'message': 'Qwen3-ASR must be ready locally or on the v2 server'}), 409
         result = remove_legacy_files()
     return jsonify({'success': True, **result})
 
@@ -1790,7 +1788,7 @@ def get_defaults():
     defaults['features'] = _get_feature_flags()
     defaults['local_inference'] = (
         {
-            'engine': 'sensevoice',
+            'engine': 'qwen3-asr',
             'incremental_asr': True,
             'incremental_trigger_silence': 0.01,
             'incremental_min_interval': 0.3,
