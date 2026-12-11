@@ -7,6 +7,7 @@ dashscope>=1.27.5,<1.28.0
 # 音频处理库
 numpy>=1.24.0
 pyaudio>=0.2.13
+PyAudioWPatch; sys_platform == 'win32'
 soundcard==0.4.6; sys_platform == 'win32'
 soxr>=1.0.0
 

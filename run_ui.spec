@@ -40,6 +40,8 @@ hiddenimports = [
     'flask_cors',
     'pythonosc',
     'pyaudio',
+    'pyaudiowpatch',
+    '_portaudiowpatch',
     'fast_langdetect',
     'googletrans',
     'aiohttp',

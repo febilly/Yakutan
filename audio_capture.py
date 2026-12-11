@@ -146,8 +146,6 @@ async def init_audio_stream(state):
                 max_in = int(info.get('maxInputChannels', 0) or 0)
                 if info.get('capture_all_channels'):
                     # WASAPI records its native channel layout; downmix below.
-                    # Requesting one channel from a stereo endpoint can corrupt
-                    # SoundCard's Windows capture data.
                     return max(1, max_in)
                 device_name = str(info.get('name', '') or '')
                 normalized_name = device_name.lower()
@@ -233,20 +231,20 @@ async def init_audio_stream(state):
                         state.debug_audio_recorder = None
                         print(f'[Audio] 无法初始化重采样后调试录音: {e}')
 
-            # 先尝试按 16k（ASR 期望）打开；失败则按设备默认采样率打开并重采样
             dev_idx = int(device_index) if device_index is not None else None
+            info = _get_device_info(dev_idx) or {}
+            device_rate = _get_device_default_rate(dev_idx)
+            first_rate = (device_rate or target_rate) if info.get('prefer_native_rate') else target_rate
             try:
-                state.input_sample_rate = target_rate
-                state.input_block_size = int(config.BLOCK_SIZE)
+                state.input_sample_rate = first_rate
+                state.input_block_size = max(1, round(config.BLOCK_SIZE * first_rate / target_rate))
                 state.capture_channels = _resolve_capture_channels(dev_idx)
-                _init_resampler(target_rate, target_rate)
+                _init_resampler(first_rate, target_rate)
                 state.stream = _open_with(
-                    target_rate, state.input_block_size, dev_idx, state.capture_channels,
+                    first_rate, state.input_block_size, dev_idx, state.capture_channels,
                 )
             except Exception:
-                device_rate = _get_device_default_rate(dev_idx)
-
-                if device_rate is not None and device_rate > 0 and device_rate != target_rate:
+                if device_rate is not None and device_rate > 0 and device_rate != first_rate:
                     scaled_block = max(256, int(round(config.BLOCK_SIZE * (device_rate / target_rate))))
                     state.input_sample_rate = int(device_rate)
                     state.input_block_size = int(scaled_block)

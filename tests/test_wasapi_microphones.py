@@ -114,6 +114,40 @@ def test_pcm_conversion_and_close_are_safe(native):
     devices.release(session)
 
 
+def test_unique_device_uses_patched_wasapi_callback_at_native_format(native):
+    devices, sc, first, second, _ = native
+    second.name = "Virtual capture"
+    pa = MagicMock()
+    driver = SimpleNamespace(PyAudio=lambda: pa, paWASAPI=13, paFloat32=1, paInt16=8, paContinue=0)
+    devices.portaudio = driver
+    pa.get_host_api_info_by_type.return_value = {"index": 7}
+    pa.get_device_info_generator_by_host_api.return_value = [
+        {"name": second.name, "index": 9, "maxInputChannels": 2, "defaultSampleRate": 44100},
+        {"name": second.name, "index": 10, "maxInputChannels": 2, "isLoopbackDevice": True},
+    ]
+    pa.open.side_effect = [OSError("float not available"), MagicMock()]
+    session, index = devices.acquire("wasapi:endpoint-b")
+    try:
+        info = session.get_device_info_by_index(index)
+        assert info["defaultSampleRate"] == 44100 and info["prefer_native_rate"]
+        stream = session.open(rate=44100, channels=2, frames_per_buffer=441)
+        try:
+            assert [call.kwargs["format"] for call in pa.open.call_args_list] == [1, 8]
+            assert pa.open.call_args.kwargs["input_device_index"] == 9
+            callback = pa.open.call_args.kwargs["stream_callback"]
+            pcm = np.array([-600, 800, 2400, -400], dtype="<i2").tobytes()
+            assert callback(pcm, 2, {}, 0) == (None, driver.paContinue)
+            assert stream.read(1) == pcm[:4]
+            assert stream.read(1) == pcm[4:]
+        finally:
+            stream.close()
+    finally:
+        devices.release(session)
+    first.recorder.assert_not_called()
+    second.recorder.assert_not_called()
+    pa.terminate.assert_called_once()
+
+
 def test_switch_unplug_and_reconnect_only_reopen_capture(native, monkeypatch):
     devices, sc, first, second, _ = native
     with ThreadPoolExecutor(max_workers=1) as executor:

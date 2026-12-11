@@ -54,7 +54,7 @@ def main(args: list[str]) -> None:
     require(bool(list(jieba.cut("中文测试"))), "Missing jieba dictionary")
     require(soxr.resample(np.zeros(480, dtype=np.float32), 48000, 16000).size == 160,
             "soxr native resampler failed")
-    for module in ("pyaudio", "soundcard", "zeroconf", "vrchat_oscquery",
+    for module in ("pyaudio", "pyaudiowpatch", "soundcard", "zeroconf", "vrchat_oscquery",
                    "dashscope.audio.asr", "dashscope.audio.qwen_omni.omni_realtime",
                    "googletrans", "deepl", "openai", "httpx", "aiohttp", "websockets",
                    "webview.platforms.winforms", "webview.platforms.edgechromium"):

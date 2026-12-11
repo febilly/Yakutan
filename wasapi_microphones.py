@@ -8,8 +8,10 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
+import queue
 import sys
 import threading
+import time
 
 import numpy as np
 
@@ -66,7 +68,7 @@ def soundcard_backend():
 
 
 class WasapiStream:
-    """Expose the PCM16 read/close interface consumed by audio_capture."""
+    """SoundCard fallback for endpoints that PortAudio cannot identify uniquely."""
 
     def __init__(self, microphone, rate, channels, blocksize):
         self.context = microphone.recorder(samplerate=rate, channels=channels,
@@ -87,13 +89,77 @@ class WasapiStream:
             self.context.__exit__(None, None, None)
 
 
+class PortAudioWasapiStream:
+    """Buffer native WASAPI callbacks for the application's PCM16 readers."""
+
+    def __init__(self, pa, driver, info, rate, channels, blocksize):
+        self.chunks = queue.Queue(maxsize=16)
+        self.buffer = bytearray()
+        self.channels = channels
+        self.stream = None
+
+        def callback(data, _frames, _time_info, _status):
+            if data:
+                try:
+                    self.chunks.put_nowait(data)
+                except queue.Full:
+                    try:
+                        self.chunks.get_nowait()
+                    except queue.Empty:
+                        pass
+                    self.chunks.put_nowait(data)
+            return None, driver.paContinue
+
+        kwargs = dict(rate=rate, channels=channels, input=True,
+                      input_device_index=info['index'], frames_per_buffer=blocksize,
+                      stream_callback=callback)
+        try:
+            self.stream = pa.open(format=driver.paFloat32, **kwargs)
+            self.float_samples = True
+        except (OSError, ValueError):
+            self.chunks = queue.Queue(maxsize=16)
+            self.stream = pa.open(format=driver.paInt16, **kwargs)
+            self.float_samples = False
+
+    def read(self, frames, exception_on_overflow=False):
+        needed = frames * self.channels * (4 if self.float_samples else 2)
+        deadline = time.monotonic() + 0.75
+        while len(self.buffer) < needed:
+            try:
+                self.buffer.extend(self.chunks.get(timeout=max(0, deadline - time.monotonic())))
+            except queue.Empty as exc:
+                raise OSError('WASAPI 麦克风未返回音频') from exc
+        data = bytes(self.buffer[:needed])
+        del self.buffer[:needed]
+        if self.float_samples:
+            samples = np.nan_to_num(np.frombuffer(data, dtype='<f4'), nan=0.0, posinf=1.0, neginf=-1.0)
+            return np.clip(np.rint(samples * 32768.0), -32768, 32767).astype('<i2').tobytes()
+        return data
+
+    def stop_stream(self):
+        if self.stream is not None:
+            self.stream.stop_stream()
+
+    def close(self):
+        if self.stream is not None:
+            stream, self.stream = self.stream, None
+            stream.close()
+
+
 class WasapiSession:
-    def __init__(self, microphone, apartment):
+    def __init__(self, microphone, apartment, *, pa=None, driver=None, native_info=None):
         self.microphone = microphone
         self.apartment = apartment
+        self.pa = pa
+        self.driver = driver
+        self.native_info = native_info
         self.device_id = PREFIX + str(microphone.id)
         self.info = dict(index=0, name=microphone.name, maxInputChannels=microphone.channels,
                          defaultSampleRate=48000, capture_all_channels=True)
+        if native_info is not None:
+            self.info.update(maxInputChannels=native_info['maxInputChannels'],
+                             defaultSampleRate=native_info['defaultSampleRate'],
+                             prefer_native_rate=True)
 
     def get_device_info_by_index(self, index):
         if index != 0:
@@ -105,20 +171,29 @@ class WasapiSession:
 
     def open(self, *, rate, channels, frames_per_buffer, input_device_index=0, **kwargs):
         self.get_device_info_by_index(input_device_index)
+        if self.native_info is not None:
+            return PortAudioWasapiStream(self.pa, self.driver, self.native_info,
+                                         rate, channels, frames_per_buffer)
         return WasapiStream(self.microphone, rate, channels, frames_per_buffer)
 
     def close(self):
-        if self.apartment is not None:
-            apartment, self.apartment = self.apartment, None
-            apartment.__exit__(None, None, None)
+        try:
+            if self.pa is not None:
+                pa, self.pa = self.pa, None
+                pa.terminate()
+        finally:
+            if self.apartment is not None:
+                apartment, self.apartment = self.apartment, None
+                apartment.__exit__(None, None, None)
 
 
 class WasapiAudioDevices:
     supports_hotplug = True
 
-    def __init__(self, backend=None, apartment=com_apartment):
+    def __init__(self, backend=None, apartment=com_apartment, portaudio=None):
         self.backend = backend or soundcard_backend
         self.apartment = apartment
+        self.portaudio = portaudio
         self.active_captures = 0
 
     def refresh(self):
@@ -173,12 +248,45 @@ class WasapiAudioDevices:
             mic = self._microphone(self.backend(), token, legacy_index)
             return PREFIX + str(mic.id)
 
+    def _capture_session(self, microphone, sc, token, apartment):
+        name = microphone.name.casefold()
+        if sum(mic.name.casefold() == name for mic in sc.all_microphones(include_loopback=False)) != 1:
+            return WasapiSession(microphone, apartment)
+        driver = self.portaudio
+        if driver is None:
+            import pyaudiowpatch as driver
+        pa = driver.PyAudio()
+        native_info = None
+        try:
+            host = pa.get_host_api_info_by_type(driver.paWASAPI)
+            if token:
+                candidates = [
+                    info for info in pa.get_device_info_generator_by_host_api(host['index'])
+                    if not info.get('isLoopbackDevice') and info.get('maxInputChannels', 0) > 0
+                    and info['name'].casefold() == name
+                ]
+                if len(candidates) == 1:
+                    native_info = candidates[0]
+            elif host['defaultInputDevice'] >= 0:
+                info = pa.get_device_info_by_index(host['defaultInputDevice'])
+                if info['name'].casefold() == name:
+                    native_info = info
+            if native_info is not None:
+                return WasapiSession(microphone, apartment, pa=pa, driver=driver, native_info=native_info)
+            return WasapiSession(microphone, apartment)
+        except OSError:
+            return WasapiSession(microphone, apartment)
+        finally:
+            if native_info is None:
+                pa.terminate()
+
     def acquire(self, token, legacy_index=None):
         apartment = self.apartment()
         apartment.__enter__()
         try:
-            microphone = self._microphone(self.backend(), token, legacy_index)
-            session = WasapiSession(microphone, apartment)
+            sc = self.backend()
+            microphone = self._microphone(sc, token, legacy_index)
+            session = self._capture_session(microphone, sc, token, apartment)
         except Exception:
             apartment.__exit__(None, None, None)
             raise
