@@ -927,6 +927,9 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
             translated_text = segment
             secondary_translated_text = segment if use_secondary_output else None
+            previous_source_segment = self.last_partial_source_segment
+            previous_translation = self.last_partial_translation
+            previous_translation_secondary = self.last_partial_translation_secondary
 
             if primary_should_translate:
                 primary_future = loop.run_in_executor(
@@ -938,7 +941,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         context_prefix=_translation_context_prefix(),
                         is_partial=True,
                         record_history=False,
-                        previous_translation=self.last_partial_translation,
+                        previous_translation=previous_translation,
+                        previous_source_text=previous_source_segment,
                         detected_source_language=detected_lang,
                     ),
                 )
@@ -954,7 +958,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         context_prefix=_translation_context_prefix(),
                         is_partial=True,
                         record_history=False,
-                        previous_translation=self.last_partial_translation_secondary,
+                        previous_translation=previous_translation_secondary,
+                        previous_source_text=previous_source_segment,
                         detected_source_language=detected_lang,
                     ),
                 )
@@ -984,11 +989,9 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
             if primary_should_translate and translated_text and not translated_text.startswith("[ERROR]"):
                 self.last_partial_translation = translated_text
-            elif primary_should_translate:
-                translated_text = ""
             else:
                 self.last_partial_translation = None
-                translated_text = segment
+                translated_text = "" if primary_should_translate else segment
 
             if (
                 use_secondary_output
@@ -997,11 +1000,11 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 and not secondary_translated_text.startswith("[ERROR]")
             ):
                 self.last_partial_translation_secondary = secondary_translated_text
-            elif use_secondary_output and secondary_should_translate:
-                secondary_translated_text = ""
             else:
                 self.last_partial_translation_secondary = None
-                secondary_translated_text = segment if use_secondary_output else ""
+                secondary_translated_text = (
+                    segment if use_secondary_output and not secondary_should_translate else ""
+                )
 
             self.last_partial_source_segment = segment
 
