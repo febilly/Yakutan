@@ -6,7 +6,8 @@ from dataclasses import replace
 import logging
 import threading
 import time
-from typing import Optional
+from collections import deque
+from typing import NamedTuple, Optional
 from urllib.parse import urlparse
 
 import config
@@ -35,6 +36,7 @@ from streaming_translation import (
     reverse_translation,
     translate_with_backend,
 )
+from streaming_translation.api.openrouter import draft_source_tokens
 from vrcx_context_bridge import build_translation_context_prefix
 
 logger = logging.getLogger(__name__)
@@ -162,6 +164,14 @@ def _speak_bilingual_display(source_tag, target_tag, translation, source):
     return build_dual_output_display(f"[{source_tag}→{target_tag}] {translation}", source)
 
 
+class _PartialDraft(NamedTuple):
+    source: str
+    primary: Optional[str]
+    secondary: Optional[str]
+    primary_target: Optional[str]
+    secondary_target: Optional[str]
+
+
 class VRChatRecognitionCallback(SpeechRecognitionCallback):
     """语音识别回调 — 处理部分结果和最终结果的翻译与输出。"""
 
@@ -172,8 +182,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         """
         self.state = state
         self.loop = None  # 将在主线程中设置
-        self.last_partial_translation = None
-        self.last_partial_translation_secondary = None
+        self._partial_drafts: deque[_PartialDraft] = deque(maxlen=12)
         self.translating_partial = False
         self.last_partial_source_segment = None
         self.pending_partial_segment = None
@@ -187,7 +196,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         self._async_result_seq = 0
         self._latest_applied_async_result_seq = 0
         self._session_generation = 0
-        self._translate_ordering_lock = threading.Lock()
+        self._translate_ordering_lock = threading.RLock()
         self._last_osc_typing_ongoing = False
         self.partial_translation_update_count = 0
         self._prefer_deepl_on_next_final = False
@@ -209,7 +218,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         self._cancel_partial_output_debounce()
         with self._translate_ordering_lock:
             self._session_generation += 1
-        self._reset_partial_translation_state()
+            self._reset_partial_translation_state()
         self._last_osc_typing_ongoing = False
         window = max(
             0.0, float(getattr(config, 'DOUBLE_MUTE_CLEAR_DISCARD_WINDOW_SECONDS', 2.0)),
@@ -431,9 +440,37 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 and async_result_seq == self._latest_applied_async_result_seq
             )
 
+    def _matching_draft(
+        self, text: str, primary_target: Optional[str], secondary_target: Optional[str],
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        """Reuse the longest translated prefix still present in this utterance."""
+        with self._translate_ordering_lock:
+            drafts = tuple(self._partial_drafts)
+        return self._select_draft(drafts, text, primary_target, secondary_target)
+
+    @staticmethod
+    def _select_draft(
+        drafts: tuple[_PartialDraft, ...], text: str,
+        primary_target: Optional[str], secondary_target: Optional[str],
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        if not drafts:
+            return None, None, None
+        current = draft_source_tokens(text)
+        longest = 0
+        best = (None, None, None)
+        for draft in drafts:
+            primary = draft.primary if draft.primary_target == primary_target else None
+            secondary = draft.secondary if draft.secondary_target == secondary_target else None
+            if not (primary or secondary):
+                continue
+            prefix = draft_source_tokens(draft.source)
+            if prefix and len(prefix) >= longest and current[:len(prefix)] == prefix:
+                best = (draft.source, primary, secondary)
+                longest = len(prefix)
+        return best
+
     def _reset_partial_translation_state(self) -> None:
-        self.last_partial_translation = None
-        self.last_partial_translation_secondary = None
+        self._partial_drafts.clear()
         self.last_partial_source_segment = None
         self.pending_partial_segment = None
         self._latest_partial_request_id = 0
@@ -853,13 +890,13 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         logger.info('Speech recognizer session opened.')
         self._cancel_partial_debounce()
         self._cancel_partial_output_debounce()
-        self._reset_partial_translation_state()
         self._discard_results = False
-        self._final_output_version = 0
-        self._final_translate_request_seq = 0
         self._last_osc_typing_ongoing = False
         with self._translate_ordering_lock:
             self._session_generation += 1
+            self._reset_partial_translation_state()
+            self._final_output_version = 0
+            self._final_translate_request_seq = 0
         # 重置翻译 API 的进行中句子修订链（如 Hy-MT2 的 WebSocket 会话），
         # 避免上一句未完成的链被当作下一句的 previous_* 携带发送
         s = self.state
@@ -954,6 +991,9 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
             translated_text = segment
             secondary_translated_text = segment if use_secondary_output else None
+            previous_source_segment, previous_translation, previous_translation_secondary = (
+                self._matching_draft(segment, actual_target, actual_secondary_target)
+            )
 
             primary_translation = self._provided_translation(remote_result, actual_target)
             if primary_should_translate and primary_translation:
@@ -968,7 +1008,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         context_prefix=_translation_context_prefix(),
                         is_partial=True,
                         record_history=False,
-                        previous_translation=self.last_partial_translation,
+                        previous_translation=previous_translation,
+                        previous_source_text=previous_source_segment,
                         detected_source_language=detected_lang,
                     ),
                 )
@@ -984,7 +1025,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         context_prefix=_translation_context_prefix(),
                         is_partial=True,
                         record_history=False,
-                        previous_translation=self.last_partial_translation_secondary,
+                        previous_translation=previous_translation_secondary,
+                        previous_source_text=previous_source_segment,
                         detected_source_language=detected_lang,
                     ),
                 )
@@ -998,42 +1040,29 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             raw_translated_text = translated_text
             raw_secondary_translated_text = secondary_translated_text
 
-            if not self._is_latest_partial_request(
-                request_id,
-                finalized_seq,
-                final_output_version,
-                session_generation,
-            ):
-                return
-
-            if not self._try_adopt_async_result(async_result_seq, session_generation):
-                return
-
-            if primary_should_translate or secondary_should_translate:
-                self.partial_translation_update_count += 1
-
-            if primary_should_translate and translated_text and not translated_text.startswith("[ERROR]"):
-                self.last_partial_translation = translated_text
-            elif primary_should_translate:
+            if primary_should_translate and (not translated_text or translated_text.startswith("[ERROR]")):
                 translated_text = ""
-            else:
-                self.last_partial_translation = None
-                translated_text = segment
-
-            if (
-                use_secondary_output
-                and secondary_should_translate
-                and secondary_translated_text
-                and not secondary_translated_text.startswith("[ERROR]")
+            if secondary_should_translate and (
+                not secondary_translated_text or secondary_translated_text.startswith("[ERROR]")
             ):
-                self.last_partial_translation_secondary = secondary_translated_text
-            elif use_secondary_output and secondary_should_translate:
                 secondary_translated_text = ""
-            else:
-                self.last_partial_translation_secondary = None
-                secondary_translated_text = segment if use_secondary_output else ""
 
-            self.last_partial_source_segment = segment
+            # The ASR thread can finalize between a validity check and a draft write.
+            with self._translate_ordering_lock:
+                if not self._is_latest_partial_request(
+                    request_id, finalized_seq, final_output_version, session_generation,
+                ) or not self._try_adopt_async_result(async_result_seq, session_generation):
+                    return
+                if primary_should_translate or secondary_should_translate:
+                    self.partial_translation_update_count += 1
+                    self._partial_drafts.append(_PartialDraft(
+                        segment,
+                        translated_text if primary_should_translate else None,
+                        secondary_translated_text if secondary_should_translate else None,
+                        actual_target,
+                        actual_secondary_target,
+                    ))
+                self.last_partial_source_segment = segment
 
             display_translation = get_display_translation_text(
                 translated_text,
@@ -1134,10 +1163,11 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         finally:
             self._partial_inflight = max(0, self._partial_inflight - 1)
             self.translating_partial = self._partial_inflight > 0
-            if self._is_latest_partial_request(
-                request_id, finalized_seq, final_output_version, session_generation,
-            ):
-                self.pending_partial_segment = None
+            with self._translate_ordering_lock:
+                if self._is_latest_partial_request(
+                    request_id, finalized_seq, final_output_version, session_generation,
+                ):
+                    self.pending_partial_segment = None
 
     async def _ordered_final_task(self, **kwargs):
         # A single recognition result can enqueue multiple final sentences.
@@ -1444,6 +1474,14 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             ):
                 force_partial_translation = bool(event.force_partial_translation)
                 segment = text if force_partial_translation else self._extract_streaming_segment(text)
+                # A → B → A: keep the displayed A and invalidate any pending B.
+                with self._translate_ordering_lock:
+                    if (
+                        segment and segment == self.last_partial_source_segment
+                        and self.pending_partial_segment and self.pending_partial_segment != segment
+                    ):
+                        self._latest_partial_request_id = 0
+                        self.pending_partial_segment = None
                 if (
                     (force_partial_translation or self._should_trigger_partial_translation(segment))
                     and (event.translation or (
@@ -1479,6 +1517,11 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             with self._translate_ordering_lock:
                 self._finalized_seq += 1
                 self._final_output_version += 1
+                # Detach this utterance before language detection can overlap the next one.
+                final_drafts = tuple(self._partial_drafts)
+                prefer_deepl = self._prefer_deepl_on_next_final
+                partial_updates = self.partial_translation_update_count
+                self._reset_partial_translation_state()
             self._cancel_partial_debounce()
             self._cancel_partial_output_debounce()
 
@@ -1529,9 +1572,9 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 use_deepl_final = False
                 max_updates = max(0, int(getattr(config, 'STREAMING_FINAL_DEEPL_MAX_UPDATES', 2)))
                 if (
-                    self._prefer_deepl_on_next_final
+                    prefer_deepl
                     and is_streaming_deepl_hybrid_mode(config.TRANSLATION_API_TYPE)
-                    and self.partial_translation_update_count <= max_updates
+                    and partial_updates <= max_updates
                     and s.deepl_fallback_translator is not None
                 ):
                     use_deepl_final = True
@@ -1560,11 +1603,10 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         self._final_translate_request_seq += 1
                         my_final_tid = self._final_translate_request_seq
 
-                previous_translation = self.last_partial_translation
-                previous_translation_secondary = self.last_partial_translation_secondary
-                previous_source_segment = self.last_partial_source_segment
+                previous_source_segment, previous_translation, previous_translation_secondary = (
+                    self._select_draft(final_drafts, text, actual_target, actual_secondary_target)
+                )
                 async_result_seq = self._next_async_result_seq()
-                self._reset_partial_translation_state()
 
                 primary_translation = self._provided_translation(event, actual_target)
                 if my_final_tid is not None:

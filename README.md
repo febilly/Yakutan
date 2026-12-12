@@ -11,7 +11,7 @@
 Yakutan 不是一个只会把语音识别结果丢给翻译 API 的小脚本。它现在更像一个面向 VRChat 语音交流场景定制的字幕工作台：
 
 - **边说边翻译**：支持 LLM 流式翻译，别人不用等你整句话说完才看到意思。
-- **中文和中式口音优先**：默认使用阿里 Qwen3 实时语音识别，也可切换 Fun-ASR、Soniox、豆包录音文件识别或本地识别。
+- **多语言实时转录**：默认使用阿里 Qwen-Audio-3.1 ASR，也可切换 Fun-ASR、Soniox、豆包录音文件识别或本地识别。
 - **懂 VRChat 的上下文**：可带上最近对话、场景说明、VRCX 当前世界/玩家信息、术语表和热词，减少人名、地名、梗词翻车。
 - **为游戏聊天框做过专门处理**：OSCQuery、聊天框长度裁剪、双闭麦清空、发送节奏、Typing 状态、RTL 文本重排都不是临时拼的。
 - **不想调参也能用**：WebUI 有简易/高级模式，常用配置自动保存，打包版开箱即用。
@@ -28,14 +28,13 @@ Yakutan 不是一个只会把语音识别结果丢给翻译 API 的小脚本。�
 4. 在 VRChat 的圆盘菜单中进入 `Options -> OSC`，打开 OSC。
 5. 回到 WebUI，选择识别/翻译配置，点击 `启动服务`。
 
-一般建议先用默认配置跑通：`Qwen3 ASR + Qwen-MT + 游戏静音时暂停转录`。确认 VRChat 聊天框能显示后，再尝试 LLM 流式翻译、本地识别、VRCX 上下文等高级功能。
+一般建议先用 `Qwen-Audio-3.1 ASR + Qwen-MT + 游戏静音时暂停转录` 跑通。确认 VRChat 聊天框能显示后，再尝试 LLM 流式翻译、本地识别、VRCX 上下文等高级功能。
 
 ## 核心能力
 
 ### 语音识别
 
-- **Qwen3 实时 ASR（默认推荐）**：适合中文、日语、英语等多语混合场景。
-- **Qwen-Audio-3.1 ASR**：阿里最新一代流式识别模型，热词直接随请求下发（无需预先创建热词表），并把 VRCX 上下文作为上下文增强注入；大陆版与国际版均可用。
+- **Qwen-Audio-3.1 ASR（默认）**：热词直接随请求下发（无需预先创建热词表），并把 VRCX 上下文作为上下文增强注入；大陆版与国际版均可用。
 - **Fun-ASR**：大陆版 DashScope 可用，作为稳定备用选择。
 - **Soniox**：对多语混讲支持较好，需要 Soniox API Key。
 - **豆包录音文件识别**：关麦后返回整段识别结果，适合不追求即时中间结果的场景。
@@ -114,7 +113,7 @@ Yakutan 的目标就是把这些 VRChat 现场问题一个个补上，而不是�
 
 ## API Key 获取
 
-- **阿里云百炼 / DashScope（常用，Qwen3 ASR、Fun-ASR、Qwen-MT 需要）**：https://bailian.console.aliyun.com/?tab=model#/model-market/detail/qwen3-asr-flash
+- **阿里云百炼 / DashScope（Qwen-Audio-3.1 ASR、Fun-ASR、Qwen-MT 需要）**：https://bailian.console.aliyun.com/
   - 注册后通常有免费额度。
   - 大学生可关注阿里云高校权益。
 
@@ -255,7 +254,7 @@ python run_ui.py
 
 - 中国大陆版请确认账号已实名并开通对应模型。
 - 国际版请确认使用国际端点，并满足账号绑定要求。
-- Qwen3 ASR、Qwen-Audio-3.1 ASR 和 Fun-ASR 都需要 DashScope API Key。
+- Qwen-Audio-3.1 ASR 和 Fun-ASR 都需要 DashScope API Key。
 
 ### 7. 为什么使用完要停止服务
 

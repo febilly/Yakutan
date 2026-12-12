@@ -580,6 +580,57 @@ class TestOpenRouterAPI:
 # ── OpenRouterStreamingAPI ────────────────────────────────────────────
 
 class TestOpenRouterStreamingAPI:
+    @pytest.mark.parametrize(
+        "previous,current,keep_draft",
+        [
+            ("I can join,", "I can join, but only after eight.", True),
+            ("I can join,", "I can join,", True),
+            ("I can join,", "I cannot join.", False),
+            ("I can", "I can't join.", False),
+            ("Room 4", "Room 42 is open.", False),
+            ("Room 4", "Room 4.5 is open.", False),
+            ("I can join,", "I can join. Send an invite.", True),
+            ("你好，世界。", "你好世界！还有谁？", True),
+            ("I can join,", "I can’t join.", False),
+            ("We meet at 8:15.", "We meet at 8:50.", False),
+        ],
+    )
+    @pytest.mark.parametrize("is_partial", [True, False])
+    @patch("streaming_translation.api.openrouter.OpenAI")
+    def test_draft_is_only_sent_for_an_unchanged_source_prefix(
+        self, mock_openai, previous, current, keep_draft, is_partial,
+    ):
+        from streaming_translation.api.openrouter import OpenRouterStreamingAPI
+
+        api = OpenRouterStreamingAPI(base_url="https://test.ai/v1", model="m", api_key="k")
+        create = mock_openai.return_value.chat.completions.create
+        create.return_value.choices = [MagicMock(message=MagicMock(content="La dernière traduction."))]
+        assert api.translate(
+            current, "en", "fr", is_partial=is_partial,
+            previous_source_text=previous, previous_translation="Ancien brouillon",
+        ) == "La dernière traduction."
+        create.assert_called_once()
+        prompt = create.call_args.kwargs["messages"][-1]["content"]
+        assert current in prompt
+        assert ("Ancien brouillon" in prompt) == keep_draft
+
+    @patch("streaming_translation.api.openrouter.OpenAI")
+    def test_filler_only_returns_empty_without_rescue_or_history(self, mock_openai):
+        from streaming_translation import ContextAwareTranslator
+        from streaming_translation.api.openrouter import OpenRouterStreamingAPI
+
+        api = OpenRouterStreamingAPI(base_url="https://test.ai/v1", model="m", api_key="k")
+        create = mock_openai.return_value.chat.completions.create
+        create.return_value.choices = [MagicMock(message=MagicMock(content="[FILLER_ONLY]"))]
+        translator = ContextAwareTranslator(api, target_language="fr", context_aware=True)
+
+        assert translator.translate(
+            "Um, you know, like, uh.", "en", previous_source_text="Um,",
+            previous_translation="Euh,",
+        ) == ""
+        create.assert_called_once()
+        assert translator.get_contexts() == []
+
     @patch("streaming_translation.api.openrouter.OpenAI")
     def test_streaming_mode_flag(self, mock_openai):
         mock_openai.return_value = MagicMock()

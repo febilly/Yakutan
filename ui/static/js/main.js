@@ -460,7 +460,7 @@ function ensureLocalInferenceBackendOption() {
         option.textContent = t('asr.local');
     } else {
         if (select.value === 'local') {
-            select.value = 'qwen';
+            select.value = DEFAULT_ASR_BACKEND;
         }
         option.disabled = true;
         // 去掉 data-i18n，避免切语言时被覆盖成不带「需要 Local 版本」的原始文案
@@ -490,12 +490,13 @@ function ensureHymt2LocalBackendOption() {
     option.textContent = t('option.hymt2BackendLocal') + ' ' + t('local.needsLocalVersion');
 }
 
+const DEFAULT_ASR_BACKEND = 'qwen_audio3';
+
 function sanitizeAsrBackendValue(value) {
-    const normalized = value || 'qwen';
-    if (normalized === 'local' && !isLocalInferenceUiEnabled()) {
-        return 'qwen';
+    if (!value || value === 'qwen' || (value === 'local' && !isLocalInferenceUiEnabled())) {
+        return DEFAULT_ASR_BACKEND;
     }
-    return normalized;
+    return value;
 }
 
 function setLocalModelBadge(badge, state) {
@@ -1866,12 +1867,12 @@ function updateSensitiveWordsHint(apiType = null) {
     hint.style.display = actualApiType === 'qwen_mt' ? 'block' : 'none';
 }
 
-/** Qwen ASR / Qwen-Audio-3.1 / Fun-ASR / Qwen-MT 依赖 DashScope Key，其余场景不校验 */
+/** Qwen-Audio-3.1 / Fun-ASR / Qwen-MT 依赖 DashScope Key，其余场景不校验 */
 function currentConfigRequiresDashscopeKey() {
     const asrBackend = document.getElementById('asr-backend')?.value;
     const enableTranslation = document.getElementById('enable-translation')?.checked ?? false;
     const translationApiType = document.getElementById('translation-api-type')?.value ?? '';
-    const byAsr = asrBackend === 'qwen' || asrBackend === 'qwen_audio3' || asrBackend === 'dashscope';
+    const byAsr = asrBackend === DEFAULT_ASR_BACKEND || asrBackend === 'dashscope';
     const byTranslation = enableTranslation && translationApiType === 'qwen_mt';
     return byAsr || byTranslation;
 }
@@ -2955,9 +2956,9 @@ function updateAsrOptionsForInternational(useInternational) {
             dashscopeOption.textContent = t('asr.dashscopeDisabled');
         }
 
-        // 如果当前选中的是 dashscope，自动切换到 qwen
+        // 如果当前选中的是 dashscope，自动切换到默认后端
         if (asrBackendSelect.value === 'dashscope') {
-            asrBackendSelect.value = 'qwen';
+            asrBackendSelect.value = DEFAULT_ASR_BACKEND;
             onSettingChange();
         }
     } else {
@@ -3146,7 +3147,7 @@ function loadConfigFromLocalStorage() {
             }
 
             if (config.asr) {
-                document.getElementById('asr-backend').value = sanitizeAsrBackendValue(config.asr.preferred_backend || 'qwen');
+                document.getElementById('asr-backend').value = sanitizeAsrBackendValue(config.asr.preferred_backend);
                 document.getElementById('enable-hot-words').checked = config.asr.enable_hot_words ?? true;
 
                 // 加载国际版设置
@@ -3317,7 +3318,7 @@ function loadDefaultConfig() {
     if (micSelect) micSelect.value = '';
 
     // ASR 配置
-    document.getElementById('asr-backend').value = 'qwen';
+    document.getElementById('asr-backend').value = DEFAULT_ASR_BACKEND;
     document.getElementById('enable-hot-words').checked = true;
     document.getElementById('use-international-endpoint').checked = false;
 

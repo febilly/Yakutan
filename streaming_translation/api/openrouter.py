@@ -21,6 +21,14 @@ except ImportError:
     raise ImportError("openai not installed. Run: pip install openai")
 
 
+def draft_source_tokens(text: str) -> tuple[str, ...]:
+    """Ignore sentence punctuation, preserving contractions, numbers and CJK characters."""
+    return tuple(re.findall(
+        r"\d+(?:[.,，]\d+)*|[A-Za-z]+(?:['’][A-Za-z]+)*|[^\s.,，。！？!?、;；…]",
+        text,
+    ))
+
+
 def merge_with_draft(fresh_translation: str, draft: str) -> str:
     """Merge *draft* (stable prefix) into *fresh_translation* (complete).
 
@@ -188,6 +196,7 @@ class OpenRouterAPI(BaseTranslationAPI):
 
     DEFAULT_FORMALITY = "medium"
     DEFAULT_STYLE = "standard"
+    _FILLER_ONLY = "[FILLER_ONLY]"
 
     JAPANESE_FORMALITY_STYLE_GUIDES = {
         "low": "For Japanese, use casual spoken Japanese in plain form.\nPrefer short, natural wording and avoid desu/masu unless needed.\nExamples: 「ちょっと待って。確認するね。わかった。」",
@@ -303,8 +312,23 @@ class OpenRouterAPI(BaseTranslationAPI):
         return (
             f"You are a VRChat voice chat translator. "
             f"Translate the user's message into {target_descriptor}.\n\n"
-            f"- Output ONLY in {target_descriptor}. No source-language words.\n"
-            "- Translate EVERY part completely. Never skip or shorten.\n"
+            f"- Output the translation in {target_descriptor}.\n"
+            '- Translate the message after "Translate this:". Each new message can change topics. '
+            "Use background for references, ambiguous meanings and terminology. "
+            "Preserve the specific people, objects and actions in the message, even if they differ from expectations. "
+            'For example, "pack the sail, leave the sale to me" refers to a boat sail and a transaction.\n'
+            "- Preserve meaning, including negation, names, numbers, uncertainty and changes of mind. "
+            "Translate the clear content of unfinished speech, even a single word.\n"
+            "- Omit filler anywhere in the sentence, including between clauses. Skip 'uh', 'um', 'you know', 'like', "
+            "'I mean', '那个', '就是说', 'えっと', 'あの', 'まあ' and 'なんか' when they only fill time. "
+            "Skip # pause markers. Never replace a filler with 嗯, 呃, 那个 or another hesitation, even in short fragments.\n"
+            "- Collapse stutters, false starts and empty repetition into one natural phrase. "
+            "For example, 'えっと、これ、これが、まあ、僕の目標です' means 'これが僕の目標です'. "
+            "Keep emphasis, answers, contrasts and meaningful uses such as 'Do you know Maya?', 'I like it', "
+            "'looks like rain', 'like twenty people', 'あの人' and 'Friday, no, Saturday'.\n"
+            "- Translate a standalone acknowledgment ('嗯', 'うん', 'uh-huh') as a reply. "
+            "After dropping fillers, translate whatever remains ('えーっと、明日' means '明日'). "
+            f"Only if nothing remains, output exactly {self._FILLER_ONLY}.\n"
             "- Use friendly spoken style. Avoid robotic or textbook phrasing.\n"
             f"- Formality guide: {style_guide}\n"
             f"- Sentence style guide: {sentence_guide}\n"
@@ -455,7 +479,8 @@ class OpenRouterAPI(BaseTranslationAPI):
             self._client_mgr.rotate_key()
             completion = self._client_mgr.get_client().chat.completions.create(**request_kwargs)
             if completion.choices and completion.choices[0].message.content:
-                return self._clean_response(completion.choices[0].message.content)
+                cleaned = self._clean_response(completion.choices[0].message.content)
+                return "" if cleaned == self._FILLER_ONLY else cleaned
             return "[ERROR] Empty response from model"
         except Exception as e:
             return f"[ERROR] {e}"
@@ -570,7 +595,7 @@ class OpenRouterAPI(BaseTranslationAPI):
         context_pairs: Optional[List[Dict[str, str]]],
         **kwargs,
     ) -> str:
-        """v12 smart-hybrid streaming translation."""
+        """Translate the latest transcript and reuse phrasing where it still fits."""
         previous_translation = kwargs.get("previous_translation")
         is_partial = kwargs.get("is_partial", False)
         previous_source_text = kwargs.get("previous_source_text")
@@ -584,21 +609,19 @@ class OpenRouterAPI(BaseTranslationAPI):
         if context_block:
             parts.append(context_block)
 
+        previous_source_text = (previous_source_text or "").strip()
+        if previous_translation and previous_source_text:
+            prefix = draft_source_tokens(previous_source_text)
+            if not prefix or draft_source_tokens(text)[:len(prefix)] != prefix:
+                previous_translation = None
+
         if previous_translation:
-            if is_partial:
-                parts.append(
-                    f"Your previous translation: {previous_translation.strip()}\n"
-                    "Source text has been updated below. Translate the full updated text. "
-                    "Keep wording consistent where meaning hasn't changed."
-                )
-            else:
-                parts.append(
-                    f"You previously translated part of this as: {previous_translation.strip()}\n"
-                    "Now the complete sentence has arrived. "
-                    "Translate the COMPLETE source text below. "
-                    "Start your translation the same way as your previous version, "
-                    "then continue translating the rest of the sentence."
-                )
+            parts.append(
+                f"Provisional translation: {previous_translation.strip()}\n"
+                "Translate the entire latest transcript below. Any part may have changed, including the start. "
+                "Rewrite any affected part of the draft and remove details the latest transcript no longer supports. "
+                "Reuse wording only where it is still accurate, natural and free of empty fillers."
+            )
 
         parts.append(f"Translate this: {text}")
 
@@ -614,10 +637,10 @@ class OpenRouterAPI(BaseTranslationAPI):
         if is_partial:
             return self._strip_trailing_partial_ellipsis(stable)
 
-        if stable.startswith("[ERROR]") or not previous_translation:
+        if not stable or stable.startswith("[ERROR]") or not previous_translation:
             return stable
 
-        needs_rescue, reason = self._check_content_completeness(
+        needs_rescue, _ = self._check_content_completeness(
             text, stable, previous_translation,
             previous_source_text=previous_source_text,
             detected_source_language=detected_source_language,

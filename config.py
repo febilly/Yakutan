@@ -47,11 +47,11 @@ def _read_first_env(*names: str, default: str = '') -> str:
 USE_INTERNATIONAL_ENDPOINT = False
 
 # 首选的语音识别后端
-PREFERRED_ASR_BACKEND = 'qwen'  # 可选: 'dashscope', 'qwen', 'qwen_audio3', 'soniox', 'doubao_file', 'local'
-                                # 注意: 'dashscope' (Fun-ASR) 仅支持中国大陆版
+DEFAULT_ASR_BACKEND = 'qwen_audio3'
+PREFERRED_ASR_BACKEND = DEFAULT_ASR_BACKEND
 
 # 有效的后端列表
-VALID_ASR_BACKENDS = {'dashscope', 'qwen', 'qwen_audio3', 'soniox', 'doubao_file', 'local'}
+VALID_ASR_BACKENDS = {DEFAULT_ASR_BACKEND, 'dashscope', 'soniox', 'doubao_file', 'local'}
 
 # ============================================================================
 # 语音识别模型配置
@@ -808,7 +808,7 @@ def get_default_ui_config() -> dict:
     """Return a fresh copy of the browser-managed configuration defaults."""
     return {
         'asr': {
-            'preferred_backend': 'qwen',
+            'preferred_backend': DEFAULT_ASR_BACKEND,
             'keepalive_interval': 30,
             'enable_hot_words': True,
             'use_international_endpoint': False,

@@ -190,17 +190,8 @@ class ContextAwareTranslator:
 
             translated = translated.strip()
 
-            is_partial = bool(kwargs.get("is_partial"))
-            if record_history and not is_partial and not translated.startswith("[ERROR]"):
-                with self._lock:
-                    self._contexts.append(
-                        TranslationHistoryEntry(
-                            source_text=text.strip(),
-                            translated_text=translated,
-                            target_language=actual_target,
-                            speaker="me",
-                        )
-                    )
+            if record_history and not kwargs.get("is_partial"):
+                self.append_history_entry(text, translated, actual_target)
 
             if translated.startswith("[ERROR]"):
                 _notify_translation_error(self, translated)
