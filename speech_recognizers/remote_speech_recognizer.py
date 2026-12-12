@@ -77,7 +77,8 @@ class RemoteSpeechRecognizer(SpeechRecognizer):
         self._latest_order = float("-inf")
         self._disconnected.clear()
         stream = RemoteSubtitleStreamClient(
-            self._url, init_config=self._settings, on_frame=self._on_frame, on_final=self._on_final,
+            self._url, init_config={**self._settings, "segmentation_mode": "sentence"},
+            on_frame=self._on_frame, on_final=self._on_final,
             on_error=self._on_error, on_disconnect=lambda _exc: self._disconnected.set(),
             timeout=self._timeout,
         )

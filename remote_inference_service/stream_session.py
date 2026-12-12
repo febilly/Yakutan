@@ -227,6 +227,14 @@ async def handle_subtitle_stream(websocket, init, *, asr_manager, hymt_backend) 
                                          "message": "Expected 16 kHz mono Opus"}))
         return
 
+    segmentation_mode = init.get("segmentation_mode", "sentence")
+    if segmentation_mode not in ("sentence", "silence"):
+        await websocket.send(json.dumps({
+            "type": "error", "code": "unsupported_segmentation_mode",
+            "message": "segmentation_mode must be 'sentence' or 'silence'",
+        }))
+        return
+
     loop = asyncio.get_running_loop()
     disconnected = threading.Event()
     outgoing = asyncio.Queue(maxsize=256)
@@ -252,6 +260,7 @@ async def handle_subtitle_stream(websocket, init, *, asr_manager, hymt_backend) 
         lambda: _RowTranslator(hymt_backend, loop, disconnected),
         lambda frame: publish("frame", frame=frame), lambda row: publish("final_row", row=row),
         on_error,
+        silence_only=segmentation_mode == "silence",
     )
 
     async def send_updates():
@@ -273,6 +282,7 @@ async def handle_subtitle_stream(websocket, init, *, asr_manager, hymt_backend) 
         )
         await asyncio.to_thread(recognizer.start)
         await websocket.send(json.dumps({
+            "segmentation_mode": segmentation_mode,
             "type": "init_ok", "protocol_version": PROTOCOL_VERSION, "service": STREAM_SERVICE,
             "audio_encoding": REQUIRED_AUDIO_ENCODING, "sample_rate": 16000,
             "translation_model": MODEL_KIND, "prompt_mode": "streamrevise",

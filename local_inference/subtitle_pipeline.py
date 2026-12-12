@@ -53,12 +53,14 @@ class LocalSubtitlePipeline:
         on_final: Callable[[dict], None],
         on_error: Callable[[Exception | str], None],
         max_concurrency: int = 1,
+        *,
+        silence_only: bool = False,
     ) -> None:
         self._make_translator = translator_factory
         self._publish = publish
         self._on_final = on_final
         self._on_error = on_error
-        self._segments = StickySubtitleSegments()
+        self._segments = StickySubtitleSegments(silence_only=silence_only)
         self._prefix = "local-" + uuid4().hex[:12] + "-"
         self._rows: dict[str, _Row] = {}
         self._pending: OrderedDict[str, None] = OrderedDict()

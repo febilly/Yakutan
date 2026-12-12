@@ -2,6 +2,7 @@
 识别回调处理模块 - 负责语音识别事件的处理和翻译协调
 """
 import asyncio
+from dataclasses import replace
 import logging
 import threading
 import time
@@ -25,7 +26,6 @@ from text_processor import (
     get_display_translation_text,
     build_streaming_output_line,
     build_dual_output_display,
-    build_tagged_translation_display,
 )
 from streaming_translation import (
     add_translation_error_listener,
@@ -158,6 +158,10 @@ def should_output_partial_results(backend: str) -> bool:
     return config.SHOW_PARTIAL_RESULTS and not is_doubao_file_backend(backend)
 
 
+def _speak_bilingual_display(source_tag, target_tag, translation, source):
+    return build_dual_output_display(f"[{source_tag}→{target_tag}] {translation}", source)
+
+
 class VRChatRecognitionCallback(SpeechRecognitionCallback):
     """语音识别回调 — 处理部分结果和最终结果的翻译与输出。"""
 
@@ -178,6 +182,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         self._partial_inflight = 0
         self._finalized_seq = 0
         self._final_output_version = 0
+        self._final_output_lock = asyncio.Lock()
         self._final_translate_request_seq = 0
         self._async_result_seq = 0
         self._latest_applied_async_result_seq = 0
@@ -552,7 +557,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
         def _dispatch() -> None:
             asyncio.create_task(
-                self._translate_final_task(
+                self._ordered_final_task(
                     text=text,
                     source_lang=source_lang,
                     normalized_source=normalized_source,
@@ -787,7 +792,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         config, 'SHOW_ORIGINAL_AND_LANG_TAG', True,
                     )
                     if show_tag:
-                        display_text = build_tagged_translation_display(
+                        display_text = _speak_bilingual_display(
                             language_code_for_osc_tag(source_lang),
                             language_code_for_osc_tag(actual_target),
                             display_translated_text,
@@ -903,6 +908,12 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         try:
             if not self._is_session_generation_current(session_generation):
                 return
+            if self._final_output_lock.locked():
+                async with self._final_output_lock:
+                    if not self._is_latest_partial_request(
+                        request_id, finalized_seq, final_output_version, session_generation,
+                    ):
+                        return
             detected_lang_info = s.language_detector.detect(segment)
             detected_lang = (remote_result.source_language if remote_result else None) or detected_lang_info['language']
             primary_enabled = getattr(config, 'SMART_TARGET_PRIMARY_ENABLED', False)
@@ -1052,7 +1063,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                     config, 'SHOW_ORIGINAL_AND_LANG_TAG', True,
                 )
                 if show_tag:
-                    display_text = build_tagged_translation_display(
+                    display_text = _speak_bilingual_display(
                         language_code_for_osc_tag(detected_lang),
                         language_code_for_osc_tag(actual_target),
                         translation_display,
@@ -1127,6 +1138,11 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 request_id, finalized_seq, final_output_version, session_generation,
             ):
                 self.pending_partial_segment = None
+
+    async def _ordered_final_task(self, **kwargs):
+        # A single recognition result can enqueue multiple final sentences.
+        async with self._final_output_lock:
+            await self._translate_final_task(**kwargs)
 
     async def _translate_final_task(
         self,
@@ -1281,7 +1297,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         config, 'SHOW_ORIGINAL_AND_LANG_TAG', True,
                     )
                     if show_tag:
-                        display_text = build_tagged_translation_display(
+                        display_text = _speak_bilingual_display(
                             language_code_for_osc_tag(source_lang),
                             language_code_for_osc_tag(actual_target),
                             display_translated_text,
@@ -1362,13 +1378,27 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             if time.monotonic() < self._discard_deadline:
                 return
             self._discard_results = False
-        s = self.state
         text = str(event.text or "").strip()
         is_ongoing = not event.is_final
         should_set_typing_started = is_ongoing and not self._last_osc_typing_ongoing
         self._last_osc_typing_ongoing = is_ongoing
         if not text:
             return
+        if event.is_final and not event.translation:
+            from local_inference.sentence_segmentation import split_text_at_sentence_boundaries
+
+            # A remote row carrying a translation already has a matched source.
+            # Only split unpaired finals, before scheduling their translations.
+            sentences = [part.strip() for part in split_text_at_sentence_boundaries(text) if part.strip()]
+            if len(sentences) > 1:
+                for sentence in sentences:
+                    self._on_sentence(replace(event, text=sentence), sentence, False)
+                return
+        self._on_sentence(event, text, should_set_typing_started)
+
+    def _on_sentence(self, event: RecognitionEvent, text: str, should_set_typing_started: bool) -> None:
+        s = self.state
+        is_ongoing = not event.is_final
         if event.is_final:
             asr_context = getattr(s, 'asr_context', None)
             if asr_context is not None:
@@ -1687,7 +1717,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                             config, 'SHOW_ORIGINAL_AND_LANG_TAG', True,
                         )
                         if show_tag:
-                            display_text = build_tagged_translation_display(
+                            display_text = _speak_bilingual_display(
                                 language_code_for_osc_tag(source_lang),
                                 language_code_for_osc_tag(actual_target),
                                 display_translated_text,

@@ -47,7 +47,7 @@ def test_authenticated_v2_audio_flush_and_text_translation(monkeypatch):
 
     async def transcribe(engine_name, _state, audio, request):
         reports.append((engine_name, audio.copy(), request))
-        return {"text": "Hello world.", "language": "en"}, "", {}
+        return {"text": "Hello world. Still talking!", "language": "en"}, "", {}
 
     async def translate(source, target, **kwargs):
         calls.append((source, target, kwargs))
@@ -65,6 +65,20 @@ def test_authenticated_v2_audio_flush_and_text_translation(monkeypatch):
                 await ws.send(json.dumps({"type": "health", "protocol_version": 1}))
                 assert json.loads(await ws.recv())["code"] == "unsupported_protocol"
 
+            for mode in (None, "sentence", "silence", "unknown"):
+                async with connect(url) as ws:
+                    init = {"type": "init", "protocol_version": 2, "service": "subtitle_stream",
+                            "audio_encoding": "opus", "sample_rate": 16000}
+                    if mode is not None:
+                        init["segmentation_mode"] = mode
+                    await ws.send(json.dumps(init))
+                    reply = json.loads(await ws.recv())
+                    if mode == "unknown":
+                        assert reply["code"] == "unsupported_segmentation_mode"
+                    else:
+                        assert reply["segmentation_mode"] == (mode or "sentence")
+                        await ws.send(json.dumps({"type": "stop"}))
+
             monkeypatch.setattr(config, "LOCAL_INFERENCE_SERVER_URL", url)
             callback = Mock()
             recognizer = create_recognizer("local", callback, corpus_text="test hotword")
@@ -77,6 +91,7 @@ def test_authenticated_v2_audio_flush_and_text_translation(monkeypatch):
                 events = [call.args[0] for call in callback.on_result.call_args_list]
                 assert [(item.text, item.is_final, item.translation) for item in events] == [
                     ("Hello world.", True, "你好，世界。"),
+                    ("Still talking!", True, "你好，世界。"),
                 ]
                 await asyncio.to_thread(recognizer.resume)
             finally:
@@ -96,4 +111,4 @@ def test_authenticated_v2_audio_flush_and_text_translation(monkeypatch):
     assert reports[0][0] == "qwen3-asr"
     assert len(reports[0][1]) >= 6437
     assert reports[0][2]["corpus_text"].startswith("test hotword")
-    assert [(source, target) for source, target, _ in calls] == [("Hello world.", "zh"), ("Hello.", "zh")]
+    assert [(source, target) for source, target, _ in calls] == [("Hello world.", "zh"), ("Still talking!", "zh"), ("Hello.", "zh")]

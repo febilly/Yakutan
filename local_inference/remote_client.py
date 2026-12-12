@@ -334,6 +334,8 @@ class RemoteSubtitleStreamClient:
                 ):
                     raise RuntimeError("远程推理流式握手不兼容，需要 protocol v2 (Opus) 推理服务")
 
+                if self._init_config.get("segmentation_mode") == "silence" and reply.get("segmentation_mode") != "silence":
+                    logger.warning("Remote server did not confirm silence segmentation; punctuation may split speech")
                 self.server_info = reply
                 handshake_done = True
                 self._ready_event.set()

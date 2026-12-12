@@ -107,6 +107,7 @@ class OSCManager:
             self._state_lock = threading.Lock()
             self._truncate_enabled = True
             self._message_history: list[HistoryMessage] = []
+            self._speak_history: list[HistoryMessage] = []
             self._history_ttl_seconds = 10.0
             self._header_line = TRANSLATION_HEADER
             self._udp_send_target: Optional[Tuple[str, int]] = None
@@ -593,6 +594,7 @@ class OSCManager:
                 self._pending_timer = None
             self._pending_message = None
             self._message_history.clear()
+            self._speak_history.clear()
             self._last_send_time = 0.0
 
         self._last_mute_value = None
@@ -841,6 +843,7 @@ class OSCManager:
         """清空历史消息（线程安全）"""
         with self._state_lock:
             self._message_history.clear()
+            self._speak_history.clear()
 
     def _send_high_priority_chatbox_update(self, text: str, ongoing: bool = False):
         """Queue an urgent chatbox update while still respecting send cooldown."""
@@ -997,6 +1000,36 @@ class OSCManager:
         except Exception as e:
             logger.error(f"[OSC] Failed to set typing state: {e}")
     
+    def _speak_chatbox(self, text: str, ongoing: bool) -> str:
+        """Keep whole language groups; a draft only overlays committed history."""
+        lines = [line.strip() for line in text.splitlines() if line.strip()][:9]
+        if not lines:
+            return ""
+        limit = self._effective_text_max_length() if self._truncate_enabled else None
+        if limit is not None:
+            while len(lines) > 1 and 2 * len(lines) - 1 > limit:
+                lines.pop()
+            budget = limit - len(lines) + 1
+            order = sorted(range(len(lines)), key=lambda i: len(lines[i]))
+            for remaining, index in zip(range(len(lines), 0, -1), order):
+                lines[index] = self._truncate_text(lines[index], max_length=budget // remaining)
+                budget -= len(lines[index])
+        block = "\n".join(lines)
+        now = time.time()
+        with self._state_lock:
+            self._speak_history = [
+                msg for msg in self._speak_history
+                if now - msg.timestamp <= self._history_ttl_seconds
+            ]
+            history = list(self._speak_history) if ongoing else self._speak_history
+            history.append(HistoryMessage(text=block, timestamp=now))
+            while len(history) > 1:
+                combined = "\n".join(msg.text for msg in history)
+                if combined.count("\n") < 9 and (limit is None or len(combined) <= limit):
+                    return combined
+                history.pop(0)
+            return block
+
     async def send_text(self, text: str, ongoing: bool):
         if (self._ipc_client is not None 
                 and self._ipc_client.is_connected() 
@@ -1004,6 +1037,8 @@ class OSCManager:
             text = self._prepare_outgoing_text_for_osc(text)
             await self._ipc_client.send_message(text, ongoing)
             return
+        # The IPC receiver owns history and prefixes when delegated.
+        text = self._speak_chatbox(text, ongoing)
         if hasattr(asyncio, "to_thread"):
             await asyncio.to_thread(self.send_text_sync, text, ongoing)
         else:

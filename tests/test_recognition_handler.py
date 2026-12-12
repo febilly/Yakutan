@@ -386,6 +386,48 @@ def _make_mock_state(executor=None, loop=None):
     return state
 
 
+def test_bilingual_sentence_order_in_chatbox(monkeypatch):
+    import config
+    from osc_manager import osc_manager
+
+    for name, value in {
+        "ENABLE_TRANSLATION": True, "TARGET_LANGUAGE": "ja", "SECONDARY_TARGET_LANGUAGE": None,
+        "SMART_TARGET_PRIMARY_ENABLED": False, "SMART_TARGET_SECONDARY_ENABLED": False,
+        "SHOW_ORIGINAL_AND_LANG_TAG": True, "ENABLE_REVERSE_TRANSLATION": False,
+    }.items():
+        monkeypatch.setattr(config, name, value)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        state = _make_mock_state(loop=loop)
+        callback = VRChatRecognitionCallback(state)
+        callback.loop = loop
+        done = asyncio.Event()
+        messages = []
+
+        def capture(text, ongoing):
+            messages.append(text)
+            if len(messages) == 2:
+                loop.call_soon_threadsafe(done.set)
+
+        osc_manager.clear_history()
+        try:
+            with patch.object(osc_manager, "send_text_sync", side_effect=capture), \
+                 patch("recognition_handler.translate_with_backend", side_effect=["こんにちは。", "またね！"]):
+                callback.on_result(RecognitionEvent(text="你好。明天见！", is_final=True, source_language="zh"))
+                await asyncio.wait_for(done.wait(), timeout=2)
+            lines = messages[-1].splitlines()
+            assert len(lines) == 4
+            assert all(not line.startswith(">>> ") for line in lines)
+            assert lines[0].endswith("こんにちは。") and lines[1] == "你好。"
+            assert lines[2].endswith("またね！") and lines[3] == "明天见！"
+        finally:
+            osc_manager.clear_history()
+            state.executor.shutdown(wait=True)
+
+    asyncio.run(exercise())
+
+
 def test_remote_final_uses_server_translation_without_second_request(monkeypatch):
     import config
 

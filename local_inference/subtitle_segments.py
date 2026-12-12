@@ -65,6 +65,7 @@ class StickySubtitleSegments:
     def __init__(
         self,
         *,
+        silence_only: bool = False,
         max_cjk_chars: int = 64,
         max_spaced_chars: int = 180,
         min_fallback_chars: int | None = None,
@@ -75,6 +76,7 @@ class StickySubtitleSegments:
             raise ValueError("max_spaced_chars must be at least 2")
         if min_fallback_chars is not None and min_fallback_chars < 1:
             raise ValueError("min_fallback_chars must be positive")
+        self._silence_only = silence_only
         self.max_cjk_chars = int(max_cjk_chars)
         self.max_spaced_chars = int(max_spaced_chars)
         self.min_fallback_chars = (
@@ -101,6 +103,12 @@ class StickySubtitleSegments:
         if not newest:
             self._segments.clear()
             return []
+
+        if self._silence_only:
+            # One revisable row until the recognizer finalizes this utterance.
+            row_id = self._segments[0].id if self._segments else self._new_id()
+            self._segments = [SubtitleSegment(row_id, newest)]
+            return list(self._segments)
 
         previous_text = "".join(segment.text for segment in self._segments)
         cuts = self._sentence_cuts(newest)

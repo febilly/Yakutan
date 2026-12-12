@@ -30,6 +30,33 @@ class _FakeIpcClient:
         self.sent = (text, ongoing)
 
 
+def test_speak_history_rolls_whole_sentences_and_replaces_drafts():
+    manager = OSCManager(truncate_messages=True)
+    manager.clear_ipc_client()
+    manager.clear_history()
+    try:
+        with patch.object(manager, "send_text_sync") as send:
+            asyncio.run(manager.send_text("hello\n你好", False))
+            asyncio.run(manager.send_text("draft\n草稿", True))
+            assert send.call_args.args == ("hello\n你好\ndraft\n草稿", True)
+            asyncio.run(manager.send_text("next\n下句", False))
+            assert send.call_args.args == ("hello\n你好\nnext\n下句", False)
+            for i in range(5):
+                asyncio.run(manager.send_text(f"T{i}\nS{i}", False))
+            assert send.call_args.args[0].splitlines() == [
+                f"{lang}{i}" for i in range(1, 5) for lang in "TS"
+            ]
+            asyncio.run(manager.send_text("a" * 100 + "\n" + "b" * 100, False))
+            text = send.call_args.args[0]
+            assert len(text) <= 144
+            assert [line[:1] for line in text.splitlines()] == ["a", "b"]
+            manager._speak_history[-1].timestamp -= 11
+            asyncio.run(manager.send_text("fresh", False))
+            assert send.call_args.args == ("fresh", False)
+    finally:
+        manager.clear_history()
+
+
 def test_truncate_preserves_direction_isolate_and_counts_controls():
     manager = OSCManager(truncate_messages=True)
     text = f"{ARABIC_RLI}{'x' * 200}{ARABIC_PDI}"
