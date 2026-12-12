@@ -30,11 +30,19 @@ def _should_show_quick_lang_bar(url):
 
 
 class PanelApi:
-    def __init__(self):
+    def __init__(self, floating_mode=False):
         self._window = None
+        self._floating_mode = bool(floating_mode)
 
     def attach_window(self, window):
         self._window = window
+
+    def is_floating(self):
+        return self._floating_mode
+
+    def move_window(self, x, y):
+        if self._window is not None and self._floating_mode:
+            self._window.move(int(round(x)), int(round(y)))
 
     def close_window(self):
         if self._window is not None:
@@ -58,7 +66,7 @@ def main(argv=None):
         content_height = max(60, content_height - QUICK_LANG_BAR_HEIGHT)
     initial_height = content_height if floating_mode else content_height + WINDOW_TITLE_BAR_HEIGHT
 
-    panel_api = PanelApi()
+    panel_api = PanelApi(floating_mode=floating_mode)
 
     # 先隐藏创建，等 resize 到正确物理像素尺寸后再显示，避免闪烁
     window = webview.create_window(

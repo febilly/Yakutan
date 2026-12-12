@@ -17,6 +17,21 @@
             --border: #3d3d4e;
         }
 
+        html.floating-panel,
+        html.floating-panel body {
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        html.floating-panel button,
+        html.floating-panel a,
+        html.floating-panel input,
+        html.floating-panel select,
+        html.floating-panel textarea {
+            touch-action: manipulation;
+        }
+
         body {
             margin: 0;
             padding: 8px;
@@ -271,6 +286,9 @@
         const QUICK_LANG_DEFAULTS = ['en', 'zh-CN', 'ja', 'ko'];
         const QUICK_LANG_BAR_HEIGHT = 27;
         const SERVICE_ACTION_TIMEOUT_MS = 30000;
+        const INTERACTIVE_DRAG_EXCLUDE_SELECTOR = 'button, a, input, select, textarea, .resize-handle';
+        const TOUCH_DRAG_THRESHOLD_PX = 3;
+        let floatingPanelEnabled = false;
         let speechIdleAnchorMs = null;
         let speechIdleEnabled = true;
         let speechIdleWarningMinutes = 3;
@@ -860,7 +878,142 @@
             window.close();
         });
 
+        function getFloatingModeFromQuery() {
+            const params = new URLSearchParams(window.location.search);
+            if (!params.has('floating')) {
+                return null;
+            }
+            const raw = (params.get('floating') || '').trim().toLowerCase();
+            return !['', '0', 'false', 'no', 'off'].includes(raw);
+        }
+
+        function setFloatingPanelEnabled(enabled) {
+            floatingPanelEnabled = !!enabled;
+            document.documentElement.classList.toggle('floating-panel', floatingPanelEnabled);
+        }
+
+        async function syncFloatingPanelMode() {
+            const fromQuery = getFloatingModeFromQuery();
+            if (fromQuery !== null) {
+                setFloatingPanelEnabled(fromQuery);
+                return;
+            }
+            if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.is_floating === 'function') {
+                try {
+                    const isFloating = await window.pywebview.api.is_floating();
+                    setFloatingPanelEnabled(!!isFloating);
+                } catch (err) {
+                    console.warn('Failed to query floating mode:', err);
+                }
+            }
+        }
+
+        function moveFloatingWindow(x, y) {
+            if (window.pywebview && typeof window.pywebview._jsApiCallback === 'function') {
+                window.pywebview._jsApiCallback('pywebviewMoveWindow', [x, y], 'move');
+                return;
+            }
+            if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.move_window === 'function') {
+                void window.pywebview.api.move_window(x, y);
+            }
+        }
+
+        function initTouchWindowDrag() {
+            let activePointerId = null;
+            let initialClientX = 0;
+            let initialClientY = 0;
+            let startScreenX = 0;
+            let startScreenY = 0;
+            let hasDragged = false;
+            let lastSentX = null;
+            let lastSentY = null;
+
+            function releaseDrag(pointerId) {
+                if (activePointerId === null) {
+                    return;
+                }
+                if (pointerId !== undefined && pointerId !== activePointerId) {
+                    return;
+                }
+                const idToRelease = activePointerId;
+                activePointerId = null;
+                hasDragged = false;
+                lastSentX = null;
+                lastSentY = null;
+                try {
+                    if (document.body.hasPointerCapture && document.body.hasPointerCapture(idToRelease)) {
+                        document.body.releasePointerCapture(idToRelease);
+                    }
+                } catch (err) {
+                    // ignore
+                }
+            }
+
+            document.body.addEventListener('pointerdown', (event) => {
+                if (!floatingPanelEnabled) {
+                    return;
+                }
+                // 鼠标拖动由 pywebview 内置 easy_drag 处理，这里接管触摸屏/触控笔输入
+                if (event.pointerType === 'mouse' || !event.isPrimary) {
+                    return;
+                }
+                const target = event.target;
+                if (target && typeof target.closest === 'function' && target.closest(INTERACTIVE_DRAG_EXCLUDE_SELECTOR)) {
+                    return;
+                }
+
+                activePointerId = event.pointerId;
+                initialClientX = event.clientX;
+                initialClientY = event.clientY;
+                startScreenX = event.screenX;
+                startScreenY = event.screenY;
+                hasDragged = false;
+                lastSentX = null;
+                lastSentY = null;
+
+                event.preventDefault();
+                try {
+                    document.body.setPointerCapture(event.pointerId);
+                } catch (err) {
+                    // ignore
+                }
+            });
+
+            document.body.addEventListener('pointermove', (event) => {
+                if (activePointerId === null || event.pointerId !== activePointerId) {
+                    return;
+                }
+                if (!hasDragged) {
+                    const dist = Math.hypot(event.screenX - startScreenX, event.screenY - startScreenY);
+                    if (dist < TOUCH_DRAG_THRESHOLD_PX) {
+                        return;
+                    }
+                    hasDragged = true;
+                }
+
+                const targetX = Math.round(event.screenX - initialClientX);
+                const targetY = Math.round(event.screenY - initialClientY);
+                if (targetX === lastSentX && targetY === lastSentY) {
+                    return;
+                }
+                lastSentX = targetX;
+                lastSentY = targetY;
+                moveFloatingWindow(targetX, targetY);
+            });
+
+            document.body.addEventListener('pointerup', (event) => releaseDrag(event.pointerId));
+            document.body.addEventListener('pointercancel', (event) => releaseDrag(event.pointerId));
+            document.body.addEventListener('lostpointercapture', (event) => releaseDrag(event.pointerId));
+            window.addEventListener('blur', () => releaseDrag());
+        }
+
+        window.addEventListener('pywebviewready', () => {
+            void syncFloatingPanelMode();
+        });
+
         // 初始化
+        void syncFloatingPanelMode();
+        initTouchWindowDrag();
         renderQuickLangButtons();
         initResizeHandles();
         renderToggleButton('stopped');
