@@ -1565,7 +1565,10 @@ def open_panel():
         python_exe = sys.executable
         # script is at project root
         panel_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "panel_app.py")
-        panel_query = [('quick_lang_bar', '1' if quick_lang_enabled else '0')]
+        panel_query = [
+            ('quick_lang_bar', '1' if quick_lang_enabled else '0'),
+            ('floating', '1' if floating_mode else '0'),
+        ]
         panel_query.extend(('quick_lang', lang) for lang in panel_quick_langs)
         panel_url = f"http://127.0.0.1:5001/panel?{urlencode(panel_query)}"
         initial_mode = "reverse-on" if getattr(config, 'ENABLE_REVERSE_TRANSLATION', False) else "reverse-off"
