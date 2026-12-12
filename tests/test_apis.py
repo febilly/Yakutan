@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
 import pytest
 
@@ -218,12 +218,54 @@ class TestGoogleDictionaryAPI:
         mock_session_instance = MagicMock()
         mock_session_instance.get.return_value = mock_resp
         mock_session_instance.closed = False
+        mock_session_instance.close = AsyncMock()
         mock_session.return_value = mock_session_instance
 
         from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
         api = GoogleDictionaryAPI(max_retries=0, proxy_url=None)
         result = api.translate("Hello", target_language="es")
         assert result == "Hola"
+
+    def test_overlapping_sentences(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
+
+        first_started, release_first = Event(), Event()
+        sessions = {}
+
+        async def translate(api, text, source, target):
+            sessions[text] = await api._get_session()
+            if text == "first":
+                first_started.set()
+                assert release_first.wait(5)
+            return text + " translated"
+
+        api = GoogleDictionaryAPI(proxy_url="")
+        with patch.object(GoogleDictionaryAPI, "_translate_async", translate), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(api.translate, "first")
+            try:
+                assert first_started.wait(5)
+                second = pool.submit(api.translate, "second")
+                assert second.result(timeout=3) == "second translated"
+                assert sessions["first"] is not sessions["second"]
+                assert pool.submit(api.translate, "third").result(timeout=3) == "third translated"
+                assert sessions["third"] is sessions["second"]
+            finally:
+                release_first.set()
+            assert first.result(timeout=3) == "first translated"
+        assert all(session.closed for session in sessions.values())
+
+    def test_sync_translate_inside_running_loop(self):
+        import asyncio
+        from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
+
+        async def call():
+            return GoogleDictionaryAPI(proxy_url="").translate("Hello")
+
+        with patch.object(GoogleDictionaryAPI, "_translate_async", return_value="Hola"):
+            assert asyncio.run(call()) == "Hola"
 
     def test_coerce_language_code(self):
         from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
