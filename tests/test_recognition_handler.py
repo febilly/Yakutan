@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from recognition_handler import VRChatRecognitionCallback
+from recognition_handler import VRChatRecognitionCallback, _PartialDraft
 from speech_recognizers.base_speech_recognizer import RecognitionEvent
 
 
@@ -247,8 +247,7 @@ class TestVRChatRecognitionCallbackInit:
         state = MagicMock()
         callback = VRChatRecognitionCallback(state)
         assert callback.state is state
-        assert callback.last_partial_translation is None
-        assert callback.last_partial_translation_secondary is None
+        assert not callback._partial_drafts
         assert callback.translating_partial is False
         assert callback._finalized_seq == 0
         assert callback._final_output_version == 0
@@ -308,14 +307,40 @@ class TestSeqManagement:
         assert cb._is_async_result_current(4, 0) is False
 
     def test_reset_partial_state(self, cb):
-        cb.last_partial_translation = "some text"
-        cb.last_partial_translation_secondary = "other"
+        cb._partial_drafts.append(_PartialDraft("Hello", "你好", "こんにちは", "zh", "ja"))
         cb._latest_partial_request_id = 42
         cb._prefer_deepl_on_next_final = True
         cb._reset_partial_translation_state()
-        assert cb.last_partial_translation is None
+        assert not cb._partial_drafts
         assert cb._latest_partial_request_id == 0
         assert cb._prefer_deepl_on_next_final is False
+
+    def test_revision_reuses_only_the_longest_matching_translation(self, cb):
+        cb._partial_drafts.extend([
+            _PartialDraft("Hey,", "嗨", None, "zh", None),
+            _PartialDraft("Hey, wait here,", "嗨，在这等", "ここで待って", "zh", "ja"),
+            _PartialDraft("Hey, wait here, I can join.", "我可以来", "参加できる", "zh", "ja"),
+        ])
+        latest = "Hey. wait here, I can't join."
+        assert cb._matching_draft(latest, "zh", "ja") == (
+            "Hey, wait here,", "嗨，在这等", "ここで待って",
+        )
+        assert cb._matching_draft(latest, "fr", "ja") == ("Hey, wait here,", None, "ここで待って")
+        assert cb._matching_draft("Don't wait here.", "zh", "ja") == (None, None, None)
+
+    @patch("recognition_handler.config")
+    def test_reverted_partial_invalidates_pending_translation(self, cfg, cb):
+        cfg.ENABLE_TRANSLATION = cfg.TRANSLATE_PARTIAL_RESULTS = True
+        cb.loop = MagicMock()
+        cb._last_osc_typing_ongoing = True
+        cb.last_partial_source_segment = "Wait here,"
+        cb.pending_partial_segment = "Wait there,"
+        cb._latest_partial_request_id = 2
+        with patch.object(cb, "_schedule_partial_translation_with_debounce") as dispatch:
+            cb.on_result(RecognitionEvent(text="Wait here, please", is_final=False))
+        assert not cb._is_latest_partial_request(2, 0, 0, 0)
+        assert cb.pending_partial_segment is None
+        dispatch.assert_not_called()
 
 
 class TestSessionLifecycle:
@@ -324,10 +349,10 @@ class TestSessionLifecycle:
         old_gen = cb._get_session_generation()
         cb.mark_mute_finalization_requested()
         cb._last_osc_typing_ongoing = True
-        cb.last_partial_translation = "old text"
+        cb._partial_drafts.append(_PartialDraft("Hello", "你好", None, "zh", None))
         cb.on_session_started()
         assert cb._get_session_generation() > old_gen
-        assert cb.last_partial_translation is None
+        assert not cb._partial_drafts
         assert cb._last_osc_typing_ongoing is False
 
     def test_on_session_stopped_preserves_final_generation_and_invalidates_partial(self):

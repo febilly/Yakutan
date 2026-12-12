@@ -21,6 +21,14 @@ except ImportError:
     raise ImportError("openai not installed. Run: pip install openai")
 
 
+def draft_source_tokens(text: str) -> tuple[str, ...]:
+    """Ignore sentence punctuation, preserving contractions, numbers and CJK characters."""
+    return tuple(re.findall(
+        r"\d+(?:[.,，]\d+)*|[A-Za-z]+(?:['’][A-Za-z]+)*|[^\s.,，。！？!?、;；…]",
+        text,
+    ))
+
+
 def merge_with_draft(fresh_translation: str, draft: str) -> str:
     """Merge *draft* (stable prefix) into *fresh_translation* (complete).
 
@@ -599,12 +607,9 @@ class OpenRouterAPI(BaseTranslationAPI):
             parts.append(context_block)
 
         previous_source_text = (previous_source_text or "").strip()
-        if previous_source_text:
-            latest = text.strip()
-            suffix = latest[len(previous_source_text):]
-            extends_word = re.match(r"[A-Za-z0-9][A-Za-z0-9'’]", previous_source_text[-1] + suffix[:1])
-            if not latest.startswith(previous_source_text) or extends_word:
-                # Revisions and changes such as can → can't invalidate the draft.
+        if previous_translation and previous_source_text:
+            prefix = draft_source_tokens(previous_source_text)
+            if not prefix or draft_source_tokens(text)[:len(prefix)] != prefix:
                 previous_translation = None
 
         if previous_translation:

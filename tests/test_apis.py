@@ -546,6 +546,11 @@ class TestOpenRouterStreamingAPI:
             ("I can join,", "I cannot join.", False),
             ("I can", "I can't join.", False),
             ("Room 4", "Room 42 is open.", False),
+            ("Room 4", "Room 4.5 is open.", False),
+            ("I can join,", "I can join. Send an invite.", True),
+            ("你好，世界。", "你好世界！还有谁？", True),
+            ("I can join,", "I can’t join.", False),
+            ("We meet at 8:15.", "We meet at 8:50.", False),
         ],
     )
     @pytest.mark.parametrize("is_partial", [True, False])

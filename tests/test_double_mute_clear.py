@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from recognition_handler import VRChatRecognitionCallback
+from recognition_handler import VRChatRecognitionCallback, _PartialDraft
 from speech_recognizers.base_speech_recognizer import RecognitionEvent
 
 
@@ -69,13 +69,11 @@ class TestDiscardPendingOutputs:
     @patch("recognition_handler.config")
     def test_discard_resets_partial_translation_state(self, mock_config, cb):
         mock_config.DOUBLE_MUTE_CLEAR_DISCARD_WINDOW_SECONDS = 2.0
-        cb.last_partial_translation = "some text"
-        cb.last_partial_translation_secondary = "other"
+        cb._partial_drafts.append(_PartialDraft("Hello", "你好", "こんにちは", "zh", "ja"))
         cb._latest_partial_request_id = 42
         cb._prefer_deepl_on_next_final = True
         cb.discard_pending_outputs()
-        assert cb.last_partial_translation is None
-        assert cb.last_partial_translation_secondary is None
+        assert not cb._partial_drafts
         assert cb._latest_partial_request_id == 0
         assert cb._prefer_deepl_on_next_final is False
 
