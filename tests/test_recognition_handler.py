@@ -446,6 +446,56 @@ def test_bilingual_sentence_order_in_chatbox(monkeypatch):
             assert all(not line.startswith(">>> ") for line in lines)
             assert lines[0].endswith("こんにちは。") and lines[1] == "你好。"
             assert lines[2].endswith("またね！") and lines[3] == "明天见！"
+            assert state.update_subtitles.call_args_list[-1].args == (
+                "你好。明天见！", "こんにちは。またね！", False, "",
+            )
+        finally:
+            osc_manager.clear_history()
+            state.executor.shutdown(wait=True)
+
+    asyncio.run(exercise())
+
+
+def test_split_sentences_merge_per_language_with_reverse_and_english(monkeypatch):
+    import config
+    from osc_manager import osc_manager
+
+    for name, value in {
+        "ENABLE_TRANSLATION": True, "TARGET_LANGUAGE": "zh-CN", "SECONDARY_TARGET_LANGUAGE": None,
+        "SMART_TARGET_PRIMARY_ENABLED": False, "SMART_TARGET_SECONDARY_ENABLED": False,
+        "SHOW_ORIGINAL_AND_LANG_TAG": True, "ENABLE_REVERSE_TRANSLATION": True,
+    }.items():
+        monkeypatch.setattr(config, name, value)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        state = _make_mock_state(loop=loop)
+        state.backwards_translator = MagicMock()
+        callback = VRChatRecognitionCallback(state)
+        callback.loop = loop
+        done = asyncio.Event()
+        subtitles_history = []
+
+        def record_subtitles(orig, trans, ongoing, rev=""):
+            state.subtitles_state.update({
+                "original": orig, "translated": trans,
+                "ongoing": ongoing, "reverse_translated": rev,
+            })
+            subtitles_history.append((orig, trans, ongoing, rev))
+            if rev == "Hello world. See you!":
+                done.set()
+
+        state.update_subtitles.side_effect = record_subtitles
+        osc_manager.clear_history()
+        try:
+            with patch.object(osc_manager, "send_text_sync"), \
+                 patch("recognition_handler.translate_with_backend", side_effect=["你好世界。", "再见！"]), \
+                 patch("recognition_handler.reverse_translation", side_effect=["Hello world.", "See you!"]):
+                callback.on_result(RecognitionEvent(text="Hello world. See you!", is_final=True, source_language="en"))
+                await asyncio.wait_for(done.wait(), timeout=2)
+            assert subtitles_history[-1] == (
+                "Hello world. See you!", "你好世界。再见！", False, "Hello world. See you!",
+            )
         finally:
             osc_manager.clear_history()
             state.executor.shutdown(wait=True)

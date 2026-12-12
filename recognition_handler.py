@@ -164,6 +164,61 @@ def _speak_bilingual_display(source_tag, target_tag, translation, source):
     return build_dual_output_display(f"[{source_tag}→{target_tag}] {translation}", source)
 
 
+def _join_subtitle_fragments(fragments: list[str]) -> str:
+    """Join split sentence fragments into one line per language for the floating panel."""
+    parts = [part.strip() for part in fragments if part and part.strip()]
+    if not parts:
+        return ""
+    result = parts[0]
+    for part in parts[1:]:
+        if result[-1] in "。！？，、；：……）］】》」』":
+            result += part
+        else:
+            result = f"{result} {part}"
+    return result
+
+
+class _SubtitleUtteranceGroup:
+    """Keep split final sentences merged per language in the floating panel."""
+
+    def __init__(self, count: int) -> None:
+        self._lock = threading.Lock()
+        self._originals: list[str] = [""] * count
+        self._primary_translations: list[str] = [""] * count
+        self._secondary_translations: list[str] = [""] * count
+        self._reverse_translations: list[str] = [""] * count
+
+    def set_sentence(
+        self,
+        index: int,
+        original: str,
+        primary_translation: str = "",
+        secondary_translation: Optional[str] = None,
+    ) -> tuple[str, str, str]:
+        with self._lock:
+            self._originals[index] = original or ""
+            self._primary_translations[index] = primary_translation or ""
+            if secondary_translation is not None:
+                self._secondary_translations[index] = secondary_translation or ""
+            return self._merged_locked()
+
+    def set_reverse(self, index: int, reverse_translation_text: str) -> tuple[str, str, str]:
+        with self._lock:
+            self._reverse_translations[index] = reverse_translation_text or ""
+            return self._merged_locked()
+
+    def _merged_locked(self) -> tuple[str, str, str]:
+        original = _join_subtitle_fragments(self._originals)
+        primary = _join_subtitle_fragments(self._primary_translations)
+        secondary = _join_subtitle_fragments(self._secondary_translations)
+        if secondary:
+            translated = f"{primary}\n{secondary}" if primary else secondary
+        else:
+            translated = primary
+        reverse = _join_subtitle_fragments(self._reverse_translations)
+        return original, translated, reverse
+
+
 class _PartialDraft(NamedTuple):
     source: str
     primary: Optional[str]
@@ -569,6 +624,57 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
         self.loop.call_soon_threadsafe(_schedule)
 
+    def _update_final_subtitles(
+        self,
+        original: str,
+        primary_translation: str = "",
+        secondary_translation: Optional[str] = None,
+        *,
+        ongoing: bool = False,
+        subtitle_group: Optional[_SubtitleUtteranceGroup] = None,
+        subtitle_index: int = 0,
+    ) -> None:
+        if subtitle_group is not None:
+            merged_original, merged_translated, merged_reverse = subtitle_group.set_sentence(
+                subtitle_index,
+                original,
+                primary_translation,
+                secondary_translation,
+            )
+            self.state.update_subtitles(merged_original, merged_translated, ongoing, merged_reverse)
+            return
+
+        if secondary_translation is not None:
+            subtitles_translated = f"{primary_translation}\n{secondary_translation}"
+        else:
+            subtitles_translated = primary_translation
+        self.state.update_subtitles(original, subtitles_translated, ongoing, "")
+
+    def _update_final_reverse_subtitles(
+        self,
+        reverse_translated_text: str,
+        *,
+        subtitle_group: Optional[_SubtitleUtteranceGroup] = None,
+        subtitle_index: int = 0,
+    ) -> None:
+        s = self.state
+        current_ongoing = s.subtitles_state.get("ongoing", False)
+        if subtitle_group is not None:
+            merged_original, merged_translated, merged_reverse = subtitle_group.set_reverse(
+                subtitle_index, str(reverse_translated_text),
+            )
+            s.update_subtitles(merged_original, merged_translated, current_ongoing, merged_reverse)
+            return
+
+        current_original = s.subtitles_state.get("original", "")
+        current_translated = s.subtitles_state.get("translated", "")
+        s.update_subtitles(
+            current_original,
+            current_translated,
+            current_ongoing,
+            str(reverse_translated_text),
+        )
+
     def _schedule_final_translation_task(
         self,
         *,
@@ -588,6 +694,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         async_result_seq: int,
         session_generation: int,
         primary_translation: Optional[str] = None,
+        subtitle_group: Optional[_SubtitleUtteranceGroup] = None,
+        subtitle_index: int = 0,
     ) -> bool:
         if not self.loop:
             return False
@@ -611,6 +719,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                     async_result_seq=async_result_seq,
                     session_generation=session_generation,
                     primary_translation=primary_translation,
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
                 )
             )
 
@@ -638,6 +748,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         async_result_seq: int,
         session_generation: int,
         primary_translation: Optional[str] = None,
+        subtitle_group: Optional[_SubtitleUtteranceGroup] = None,
+        subtitle_index: int = 0,
     ) -> None:
         """Non-blocking: run final translation in executor, post results to event loop.
 
@@ -744,6 +856,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                                     reverse_translated_text=reverse_text,
                                     async_result_seq=async_result_seq,
                                     session_generation=session_generation,
+                                    subtitle_group=subtitle_group,
+                                    subtitle_index=subtitle_index,
                                 )
                             )
                         )
@@ -770,6 +884,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         reverse_translated_text: Optional[str],
         async_result_seq: int,
         session_generation: int,
+        subtitle_group: Optional[_SubtitleUtteranceGroup] = None,
+        subtitle_index: int = 0,
     ) -> None:
         """Apply translation results on the event loop (display, subtitles, OSC).
 
@@ -792,7 +908,11 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             if not is_translated:
                 print(f'识别：{display_source_text}')
                 display_text = display_source_text
-                s.update_subtitles(display_source_text, "", False, "")
+                self._update_final_subtitles(
+                    display_source_text,
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
+                )
             else:
                 print(f'主目标语言：{actual_target}')
                 primary_display_language = (
@@ -820,9 +940,12 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         actual_target,
                         actual_secondary_target,
                     )
-                    subtitles_translated = (
-                        f"{display_translated_text}\n"
-                        f"{secondary_display_translated_text}"
+                    self._update_final_subtitles(
+                        display_source_text,
+                        str(display_translated_text),
+                        str(secondary_display_translated_text),
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
                     )
                 else:
                     show_tag = primary_should_translate and getattr(
@@ -837,11 +960,12 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         )
                     else:
                         display_text = str(display_translated_text)
-                    subtitles_translated = str(display_translated_text)
-
-                s.update_subtitles(
-                    display_source_text, subtitles_translated, False, "",
-                )
+                    self._update_final_subtitles(
+                        display_source_text,
+                        str(display_translated_text),
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
+                    )
 
             if not self._is_async_result_current(async_result_seq, session_generation):
                 return
@@ -876,12 +1000,10 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 reverse_translated_text is not None
                 and self._is_async_result_current(async_result_seq, session_generation)
             ):
-                current_original = s.subtitles_state.get("original", "")
-                current_translated = s.subtitles_state.get("translated", "")
-                current_ongoing = s.subtitles_state.get("ongoing", False)
-                s.update_subtitles(
-                    current_original, current_translated,
-                    current_ongoing, str(reverse_translated_text),
+                self._update_final_reverse_subtitles(
+                    str(reverse_translated_text),
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
                 )
         except Exception:
             logger.exception("Apply direct translation results failed")
@@ -1193,6 +1315,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         async_result_seq: int,
         session_generation: int,
         primary_translation: Optional[str] = None,
+        subtitle_group: Optional[_SubtitleUtteranceGroup] = None,
+        subtitle_index: int = 0,
     ) -> None:
         s = self.state
         try:
@@ -1282,7 +1406,11 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             if not is_translated:
                 print(f'识别：{display_source_text}')
                 display_text = display_source_text
-                s.update_subtitles(display_source_text, "", False, "")
+                self._update_final_subtitles(
+                    display_source_text,
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
+                )
             else:
                 print(f'主目标语言：{actual_target}')
 
@@ -1318,9 +1446,12 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         actual_target,
                         actual_secondary_target,
                     )
-                    subtitles_translated = (
-                        f"{display_translated_text}\n"
-                        f"{secondary_display_translated_text}"
+                    self._update_final_subtitles(
+                        display_source_text,
+                        str(display_translated_text),
+                        str(secondary_display_translated_text),
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
                     )
                 else:
                     show_tag = primary_should_translate and getattr(
@@ -1335,14 +1466,12 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         )
                     else:
                         display_text = str(display_translated_text)
-                    subtitles_translated = str(display_translated_text)
-
-                s.update_subtitles(
-                    display_source_text,
-                    subtitles_translated,
-                    False,
-                    "",
-                )
+                    self._update_final_subtitles(
+                        display_source_text,
+                        str(display_translated_text),
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
+                    )
 
             if not self._is_async_result_current(async_result_seq, session_generation):
                 return
@@ -1390,14 +1519,10 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         async_result_seq, session_generation,
                     )
                 ):
-                    current_original = s.subtitles_state.get("original", "")
-                    current_translated = s.subtitles_state.get("translated", "")
-                    current_ongoing = s.subtitles_state.get("ongoing", False)
-                    s.update_subtitles(
-                        current_original,
-                        current_translated,
-                        current_ongoing,
+                    self._update_final_reverse_subtitles(
                         str(reverse_translated_text),
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
                     )
         except Exception:
             logger.exception("Final translation task failed")
@@ -1421,12 +1546,27 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             # Only split unpaired finals, before scheduling their translations.
             sentences = [part.strip() for part in split_text_at_sentence_boundaries(text) if part.strip()]
             if len(sentences) > 1:
-                for sentence in sentences:
-                    self._on_sentence(replace(event, text=sentence), sentence, False)
+                subtitle_group = _SubtitleUtteranceGroup(len(sentences))
+                for index, sentence in enumerate(sentences):
+                    self._on_sentence(
+                        replace(event, text=sentence),
+                        sentence,
+                        False,
+                        subtitle_group=subtitle_group,
+                        subtitle_index=index,
+                    )
                 return
         self._on_sentence(event, text, should_set_typing_started)
 
-    def _on_sentence(self, event: RecognitionEvent, text: str, should_set_typing_started: bool) -> None:
+    def _on_sentence(
+        self,
+        event: RecognitionEvent,
+        text: str,
+        should_set_typing_started: bool,
+        *,
+        subtitle_group: Optional[_SubtitleUtteranceGroup] = None,
+        subtitle_index: int = 0,
+    ) -> None:
         s = self.state
         is_ongoing = not event.is_final
         if event.is_final:
@@ -1530,7 +1670,12 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 source_lang = event.source_language or source_lang_info['language']
                 display_text = get_display_text(text, source_lang)
                 print(f'识别：{display_text}')
-                s.update_subtitles(display_text, "", is_ongoing, "")
+                self._update_final_subtitles(
+                    display_text,
+                    ongoing=is_ongoing,
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
+                )
             else:
                 source_lang_info = s.language_detector.detect(text)
                 source_lang = event.source_language or source_lang_info['language']
@@ -1627,6 +1772,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         async_result_seq=async_result_seq,
                         session_generation=session_generation,
                         primary_translation=primary_translation,
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
                     ):
                         return
                     self._dispatch_final_translation_to_executor(
@@ -1645,6 +1792,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                         async_result_seq=async_result_seq,
                         session_generation=session_generation,
                         primary_translation=primary_translation,
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
                     )
                     return
 
@@ -1722,7 +1871,12 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 if not is_translated:
                     print(f'识别：{display_source_text}')
                     display_text = display_source_text
-                    s.update_subtitles(display_source_text, "", is_ongoing, "")
+                    self._update_final_subtitles(
+                        display_source_text,
+                        ongoing=is_ongoing,
+                        subtitle_group=subtitle_group,
+                        subtitle_index=subtitle_index,
+                    )
                 else:
                     print(f'主目标语言：{actual_target}')
 
@@ -1793,15 +1947,21 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
 
         if is_translated:
             if use_secondary_output and secondary_display_translated_text is not None:
-                s.update_subtitles(
+                self._update_final_subtitles(
                     display_source_text,
-                    f"{display_translated_text}\n{secondary_display_translated_text}",
-                    is_ongoing,
-                    "",
+                    str(display_translated_text),
+                    str(secondary_display_translated_text),
+                    ongoing=is_ongoing,
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
                 )
             else:
-                s.update_subtitles(
-                    display_source_text, str(display_translated_text), is_ongoing, "",
+                self._update_final_subtitles(
+                    display_source_text,
+                    str(display_translated_text),
+                    ongoing=is_ongoing,
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
                 )
 
         _should_send = (not is_ongoing) or should_output_partial_results(
@@ -1835,12 +1995,8 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 s.backwards_translator, translated_text, actual_target, normalized_source,
             )
             if reverse_translated_text is not None:
-                current_original = s.subtitles_state.get("original", "")
-                current_translated = s.subtitles_state.get("translated", "")
-                current_ongoing = s.subtitles_state.get("ongoing", False)
-                s.update_subtitles(
-                    current_original,
-                    current_translated,
-                    current_ongoing,
+                self._update_final_reverse_subtitles(
                     str(reverse_translated_text),
+                    subtitle_group=subtitle_group,
+                    subtitle_index=subtitle_index,
                 )
