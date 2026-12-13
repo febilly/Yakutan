@@ -115,3 +115,43 @@ def test_declared_runtime_modules_are_actually_imported():
         assert any(f"import {module}" in text for text in sources), (
             f"{module} 在运行时依赖清单里，但仓库里没有任何 import，打包后会被判为缺失"
         )
+
+
+def test_run_ui_spec_collects_local_package_submodules_without_cwd_on_sys_path():
+    """pyinstaller.exe 执行 spec 时 sys.path 不含仓库根目录，spec 必须先补全路径再 collect_submodules。"""
+    script = """
+import json
+from pathlib import Path
+
+captured = {}
+
+def _fake_analysis(*args, **kwargs):
+    captured["hiddenimports"] = list(kwargs.get("hiddenimports", []))
+    class _Obj:
+        pure = zipped_data = scripts = binaries = zipfiles = datas = []
+    return _Obj()
+
+spec_path = Path(%(spec)r)
+ns = {
+    "__file__": str(spec_path),
+    "SPECPATH": str(spec_path.parent),
+    "Analysis": _fake_analysis,
+    "PYZ": lambda *a, **kw: None,
+    "EXE": lambda *a, **kw: None,
+}
+exec(compile(spec_path.read_text(encoding="utf-8"), str(spec_path), "exec"), ns)
+print(json.dumps(captured["hiddenimports"]))
+""" % {"spec": str(ROOT / "run_ui.spec")}
+
+    result = subprocess.run(
+        [sys.executable, "-P", "-c", script],
+        cwd=str(ROOT), check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+    hiddenimports = set(json.loads(result.stdout.strip().splitlines()[-1]))
+    for expected in (
+        "local_inference.asr_sensevoice",
+        "local_inference.qwen3_asr_mtmd",
+        "local_inference.opus_audio",
+        "streaming_translation.pipeline",
+    ):
+        assert expected in hiddenimports, f"run_ui.spec 未收集到 {expected}"

@@ -7,6 +7,14 @@ block_cipher = None
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 import importlib.util
+import sys
+from pathlib import Path
+
+# PyInstaller runs the spec from its console script, so the repo root is not on
+# sys.path yet when collect_submodules() inspects local packages.
+_repo_root = str(Path(SPECPATH).resolve()) if 'SPECPATH' in globals() else str(Path.cwd().resolve())
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
 
 datas = [
     ('hot_words', 'hot_words'),
@@ -21,7 +29,6 @@ if _pykakasi_spec is not None and getattr(_pykakasi_spec, 'submodule_search_loca
     datas += collect_data_files('pykakasi')
 
 # Bundle Silero VAD; other model weights and Vulkan runtime are downloaded in the UI.
-from pathlib import Path
 _silero_vad = Path('local_inference/models/silero_vad')
 if _silero_vad.is_dir():
     datas += [(str(_silero_vad), 'local_inference/models/silero_vad')]
