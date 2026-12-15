@@ -1,5 +1,6 @@
 import sys
 import ctypes
+from ctypes import wintypes
 import webview
 import logging
 from urllib.parse import parse_qs, urlparse
@@ -9,6 +10,13 @@ WINDOW_TITLE_BAR_HEIGHT = 32
 PANEL_CONTENT_HEIGHT_TWO_LINES = 147 - WINDOW_TITLE_BAR_HEIGHT
 PANEL_CONTENT_HEIGHT_THREE_LINES = 170 - WINDOW_TITLE_BAR_HEIGHT
 QUICK_LANG_BAR_HEIGHT = 27
+GWL_STYLE = -16
+WS_MAXIMIZEBOX = 0x00010000
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 
 def _parse_panel_width(raw_value):
@@ -29,6 +37,89 @@ def _should_show_quick_lang_bar(url):
         return True
 
 
+def _enable_native_non_client_region(window):
+    """在 WebView2 首次导航前启用原生非客户区拖动（app-region: drag），
+    由 Windows DWM 接管鼠标/触摸/触控笔拖动，避免 JS 改窗口坐标的反馈抖动。"""
+    form = getattr(window, 'native', None)
+    browser = getattr(form, 'browser', None)
+    wv = getattr(browser, 'webview', None)
+    if wv is None:
+        return False
+
+    core = getattr(wv, 'CoreWebView2', None)
+    if core is not None:
+        settings = getattr(core, 'Settings', None)
+        if settings is not None and hasattr(settings, 'IsNonClientRegionSupportEnabled'):
+            settings.IsNonClientRegionSupportEnabled = True
+            return True
+        return False
+
+    orig_ready = getattr(browser, 'on_webview_ready', None)
+    if orig_ready is None:
+        return False
+
+    def _wrapped_on_webview_ready(sender, args):
+        try:
+            if getattr(args, 'IsSuccess', False):
+                settings = sender.CoreWebView2.Settings
+                if hasattr(settings, 'IsNonClientRegionSupportEnabled'):
+                    settings.IsNonClientRegionSupportEnabled = True
+        except Exception:
+            logging.getLogger(__name__).exception(
+                'Failed to enable WebView2 non-client region support'
+            )
+        orig_ready(sender, args)
+
+    wv.CoreWebView2InitializationCompleted -= orig_ready
+    wv.CoreWebView2InitializationCompleted += _wrapped_on_webview_ready
+    return True
+
+
+def _disable_window_maximize(window):
+    """禁用无边框悬浮窗的最大化样式，防止双击/双点可拖动区域时误触发全屏最大化。"""
+    if sys.platform != 'win32':
+        return
+    form = getattr(window, 'native', None)
+    if form is None:
+        return
+
+    def _apply():
+        try:
+            form.MaximizeBox = False
+        except Exception:
+            pass
+        try:
+            hwnd = form.Handle.ToInt32()
+            user32 = ctypes.windll.user32
+            style = user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_STYLE)
+            if style & WS_MAXIMIZEBOX:
+                user32.SetWindowLongW(
+                    wintypes.HWND(hwnd),
+                    GWL_STYLE,
+                    ctypes.c_long(style & ~WS_MAXIMIZEBOX),
+                )
+                user32.SetWindowPos(
+                    wintypes.HWND(hwnd),
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+        except Exception:
+            logging.getLogger(__name__).exception('Failed to disable maximize box')
+
+    try:
+        if getattr(form, 'InvokeRequired', False):
+            from System import Action
+            form.Invoke(Action(_apply))
+        else:
+            _apply()
+    except Exception:
+        _apply()
+
+
 class PanelApi:
     def __init__(self, floating_mode=False):
         self._window = None
@@ -39,10 +130,6 @@ class PanelApi:
 
     def is_floating(self):
         return self._floating_mode
-
-    def move_window(self, x, y):
-        if self._window is not None and self._floating_mode:
-            self._window.move(int(round(x)), int(round(y)))
 
     def close_window(self):
         if self._window is not None:
@@ -65,6 +152,7 @@ def main(argv=None):
     if not show_quick_lang_bar:
         content_height = max(60, content_height - QUICK_LANG_BAR_HEIGHT)
     initial_height = content_height if floating_mode else content_height + WINDOW_TITLE_BAR_HEIGHT
+    use_native_floating_drag = floating_mode and sys.platform == 'win32'
 
     panel_api = PanelApi(floating_mode=floating_mode)
 
@@ -75,6 +163,7 @@ def main(argv=None):
         width=panel_width,
         height=initial_height,
         frameless=floating_mode,
+        easy_drag=not use_native_floating_drag,
         on_top=floating_mode,
         resizable=True,
         hidden=True,
@@ -82,10 +171,15 @@ def main(argv=None):
     )
     panel_api.attach_window(window)
 
+    if use_native_floating_drag:
+        window.events.before_show += lambda: _enable_native_non_client_region(window)
+
     def on_started():
         # pywebview 的 AutoScaleMode.Dpi 缩放行为不一致，
         # 这里用 resize() (直接调 SetWindowPos) 强制设为正确的尺寸
         window.resize(panel_width, initial_height)
+        if use_native_floating_drag:
+            _disable_window_maximize(window)
         window.show()
 
     logging.getLogger('pywebview').setLevel(logging.ERROR)
