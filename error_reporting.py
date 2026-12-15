@@ -53,6 +53,7 @@ HINT_TEXT_ZH = {
     "invalidApiKey": "{key} 无效或已失效：请重新生成 API Key 并填入“API Keys 配置”，同时检查对应账户的余额是否充足，以及需要实名认证的账户是否已完成实名认证。",
     "modelNotExist": "服务端提示模型不存在：当前版本使用的模型可能已下线，请更新 Yakutan 到最新版本；同时确认 API Key 的地域（中国大陆/国际版）与所选模型一致。",
     "accountUnavailable": "{key} 对应的账户欠费、额度已用完或无权访问该模型：请到对应平台的控制台检查余额与模型开通状态。",
+    "googleDictionaryQuota": "内置的 Google 词典接口触发了 GCP 限额或频率限制（与你的 API Key 无关）：请稍后再试，或临时关闭反向翻译。",
     "invalidCloseFrame": "识别服务的连接被异常断开，且返回内容无法解析。常见原因是加速器/代理干扰了连接（加速器请勿使用“进程模式”），也可能是账户欠费或无权限。",
     "network": "连接服务失败：请检查网络、代理/加速器以及防火墙设置。",
     "audioDevice": "打开麦克风失败：请检查麦克风是否被其他程序独占、是否在系统中被禁用，或在设置中重新选择麦克风。",
@@ -241,6 +242,8 @@ def record_error(
     message = describe_exception(error)
     if hint is None:
         hint = classify_error(message)
+    elif hint == "":
+        hint = None
     if hint not in _KEY_HINTS:
         # 只有 Key 相关的问题才点名 Key，免得把网络/麦克风问题误导成 Key 问题
         key = None

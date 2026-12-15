@@ -105,6 +105,27 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
             self.proxy_url = refresh_system_proxy()
             return self.proxy_url
 
+    @staticmethod
+    def _format_http_error(status: int, body: str) -> str:
+        raw = str(body or "").strip()
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                if isinstance(err, dict):
+                    api_status = str(err.get("status") or "").strip()
+                    message = str(err.get("message") or "").strip()
+                    if api_status and message:
+                        return f"[ERROR] HTTP {status} ({api_status}): {message}"
+                    if message:
+                        return f"[ERROR] HTTP {status}: {message}"
+                    if api_status:
+                        return f"[ERROR] HTTP {status} ({api_status})"
+        return f"[ERROR] HTTP {status}: {raw[:300]}" if raw else f"[ERROR] HTTP {status}"
+
     async def _translate_async(
         self, text: str, source_language: str, target_language: str
     ) -> str:
@@ -134,7 +155,7 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
                         if "translateResponse" in data:
                             return data["translateResponse"].get("translateText", "")
                         return "[ERROR] Unexpected API response format"
-                    return f"[ERROR] HTTP {resp.status}: {await resp.text()}"
+                    return self._format_http_error(resp.status, await resp.text())
             except (
                 aiohttp.ClientConnectionError,
                 aiohttp.ClientSSLError,

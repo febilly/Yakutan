@@ -467,10 +467,12 @@ def reinitialize_translator(state, cfg: TranslationConfig) -> None:
     state.backwards_translation_api = _build_api(GoogleDictionaryAPI, cfg)
     state.backwards_translator = ContextAwareTranslator(
         translation_api=state.backwards_translation_api,
+        api_name="GoogleDictionary",
         max_context_size=6,
         target_language="en",
         context_aware=False,
     )
+    state.backwards_translator.is_reverse = True
 
     # DeepL fallback (hybrid mode only)
     state.deepl_fallback_translation_api = None
@@ -599,12 +601,18 @@ def reverse_translation(
     target_language: str,
 ) -> Optional[str]:
     """Reverse-translate the result (e.g. for verification display)."""
+    text = str(translated_text or "").strip()
+    if not text or text.startswith("[ERROR]"):
+        return None
     try:
         result = backwards_translator.translate(
-            translated_text,
+            text,
             source_language=source_language,
             target_language=target_language,
         )
+        if isinstance(result, str) and result.startswith("[ERROR]"):
+            logger.warning("Reverse translation failed: %s", result)
+            return None
         return result
     except Exception as e:
         logger.warning("Reverse translation failed: %s", e)

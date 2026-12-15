@@ -277,6 +277,19 @@ class TestGoogleDictionaryAPI:
         assert GoogleDictionaryAPI._coerce_language_code(None) == "en"
         assert GoogleDictionaryAPI._coerce_language_code("fr") == "fr"
 
+    def test_format_http_error_extracts_gcp_quota_message(self):
+        from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
+
+        body = (
+            '{\n  "error": {\n    "code": 429,\n'
+            '    "message": "Quota exceeded for quota metric \'Requests\'",\n'
+            '    "status": "RESOURCE_EXHAUSTED"\n  }\n}'
+        )
+        assert (
+            GoogleDictionaryAPI._format_http_error(429, body)
+            == "[ERROR] HTTP 429 (RESOURCE_EXHAUSTED): Quota exceeded for quota metric 'Requests'"
+        )
+
 
 # ── QwenMTAPI ─────────────────────────────────────────────────────────
 

@@ -502,3 +502,13 @@ class TestReverseTranslation:
         mock_bt.translate.side_effect = RuntimeError("fail")
         result = reverse_translation(mock_bt, "Hola", "es", "en")
         assert result is None
+
+    def test_error_string_returns_none(self):
+        mock_bt = MagicMock()
+        mock_bt.translate.return_value = "[ERROR] HTTP 429 (RESOURCE_EXHAUSTED): Quota exceeded"
+        assert reverse_translation(mock_bt, "Hola", "es", "en") is None
+
+    def test_skips_when_primary_text_is_error(self):
+        mock_bt = MagicMock()
+        assert reverse_translation(mock_bt, "[ERROR] DeepL API auth failed", "es", "en") is None
+        mock_bt.translate.assert_not_called()

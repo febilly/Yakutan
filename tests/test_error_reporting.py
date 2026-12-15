@@ -299,3 +299,26 @@ class TestTranslationErrorReporting:
         translator = self._translator("DeepLAPI", error_text="hello")
         assert translator.translate("你好") == "hello"
         assert get_last_error() is None
+
+    def test_reverse_google_dictionary_gcp_quota_uses_dedicated_hint(self):
+        translator = self._translator(
+            "GoogleDictionaryAPI",
+            error_text="[ERROR] HTTP 429 (RESOURCE_EXHAUSTED): Quota exceeded for quota metric 'Requests'",
+        )
+        translator.is_reverse = True
+        assert translator.translate("hello").startswith("[ERROR]")
+        last = get_last_error()
+        assert last["source"] == "translation"
+        assert last["hint"] == "googleDictionaryQuota"
+        assert last["key"] is None
+        assert last["message"].startswith("反向翻译失败（Google 词典）:")
+
+    def test_keyless_google_dictionary_auth_error_is_not_misclassified_as_user_key(self):
+        translator = self._translator(
+            "GoogleDictionaryAPI",
+            error_text="[ERROR] HTTP 401: API key is invalid",
+        )
+        assert translator.translate("hello").startswith("[ERROR]")
+        last = get_last_error()
+        assert last["hint"] is None
+        assert last["key"] is None

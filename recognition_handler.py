@@ -11,7 +11,7 @@ from typing import NamedTuple, Optional
 from urllib.parse import urlparse
 
 import config
-from error_reporting import asr_backend_key, record_error
+from error_reporting import asr_backend_key, classify_error, record_error
 from osc_manager import osc_manager
 from shared.hymt_languages import normalize_hymt_language
 from speech_recognizers.base_speech_recognizer import (
@@ -92,8 +92,23 @@ _TRANSLATION_API_INFO = {
     'QwenMTAPI': ('Qwen-MT', 'dashscope'),
     'HyMT2API': ('Hy-MT2', None),
     'GoogleWebAPI': ('Google', None),
-    'GoogleDictionaryAPI': ('Google', None),
+    'GoogleDictionaryAPI': ('Google 词典', None),
 }
+
+_GOOGLE_DICTIONARY_QUOTA_PATTERNS = (
+    'http 429',
+    'status 429',
+    'error code: 429',
+    'resource_exhausted',
+    'quota exceeded',
+    'quota metric',
+    'rate limit',
+    'ratelimitexceeded',
+    'dailylimitexceeded',
+    'http 403',
+)
+
+_KEY_ONLY_ERROR_HINTS = frozenset({'invalidApiKey', 'accountUnavailable'})
 
 
 def _llm_endpoint_host(api) -> Optional[str]:
@@ -103,11 +118,17 @@ def _llm_endpoint_host(api) -> Optional[str]:
     return host or None
 
 
+def _is_google_dictionary_quota_error(detail: str) -> bool:
+    lowered = str(detail or '').lower()
+    return any(pattern in lowered for pattern in _GOOGLE_DICTIONARY_QUOTA_PATTERNS)
+
+
 def _report_translation_error(translator, error_text: str) -> None:
     api = getattr(translator, 'translation_api', None)
+    api_cls_name = type(api).__name__
     api_label, key = _TRANSLATION_API_INFO.get(
-        type(api).__name__,
-        (getattr(translator, 'api_name', None) or type(api).__name__, None),
+        api_cls_name,
+        (getattr(translator, 'api_name', None) or api_cls_name, None),
     )
     key_detail = _llm_endpoint_host(api) if key == 'llm' else None
     if key_detail:
@@ -115,9 +136,23 @@ def _report_translation_error(translator, error_text: str) -> None:
     detail = str(error_text or '')
     if detail.startswith('[ERROR]'):
         detail = detail[len('[ERROR]'):].strip()
+
+    is_reverse = bool(getattr(translator, 'is_reverse', False))
+    prefix = '反向翻译失败' if is_reverse else '翻译失败'
+    message = f'{prefix}（{api_label}）: {detail or "未知错误"}'
+
+    hint = None
+    if api_cls_name == 'GoogleDictionaryAPI' and _is_google_dictionary_quota_error(detail):
+        hint = 'googleDictionaryQuota'
+    elif key is None:
+        # 无需用户 API Key 的内置/本地翻译后端绝不归类为 API Key 无效或账户欠费
+        auto_hint = classify_error(message)
+        hint = '' if auto_hint in _KEY_ONLY_ERROR_HINTS else auto_hint
+
     record_error(
         'translation',
-        f'翻译失败（{api_label}）: {detail or "未知错误"}',
+        message,
+        hint=hint,
         key=key,
         key_detail=key_detail,
     )
