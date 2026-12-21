@@ -99,6 +99,7 @@ class WsFactory:
     def __init__(self) -> None:
         self.script: List[Any] = []
         self.calls = 0
+        self.connect_calls: List[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self._lock = threading.Lock()
 
     def queue(self, fake: FakeWebSocket) -> FakeWebSocket:
@@ -111,6 +112,7 @@ class WsFactory:
     def __call__(self, *args: Any, **kwargs: Any) -> FakeWebSocket:
         with self._lock:
             self.calls += 1
+            self.connect_calls.append((args, kwargs))
             if self.script:
                 item = self.script.pop(0)
             else:
@@ -182,11 +184,19 @@ def test_disconnect_triggers_auto_reconnect_and_replays_session(fast_reconnect, 
     fake1.script.append(soniox_mod.ConnectionClosedError(None, None))
     assert wait_until(lambda: recognizer._connected and recognizer._ws is fake2)
 
-    # 第二次建连重放了会话语义（语言提示 + 上下文）
-    config_msg = json.loads(fake2.sent[0])
-    assert config_msg["api_key"] == "test-key"
-    assert config_msg["language_hints"] == ["ja", "en"]
-    assert "FooTerm" in config_msg["context"]["terms"]
+    # 首次连接与断线重连都通过握手头鉴权，首帧不再携带 api_key，且重放语言/上下文配置
+    expected_call = (
+        (soniox_mod.SONIOX_WEBSOCKET_URL,),
+        {"additional_headers": {"Authorization": "Bearer test-key"}},
+    )
+    assert factory.connect_calls == [expected_call, expected_call]
+
+    for fake in (fake1, fake2):
+        config_msg = json.loads(fake.sent[0])
+        assert "api_key" not in config_msg
+        assert "test-key" not in fake.sent[0]
+        assert config_msg["language_hints"] == ["ja", "en"]
+        assert "FooTerm" in config_msg["context"]["terms"]
 
     # 回调语义：断开时 stopped，重建后重新 started
     assert callback.started >= 2
@@ -449,3 +459,55 @@ def test_send_failure_on_live_connection_closes_and_reconnects(fast_reconnect, m
     assert wait_until(lambda: b"post-recovery-frame" in fake2.sent)
 
     recognizer.stop()
+
+
+def test_auth_header_strips_whitespace_and_omits_api_key_from_config(fast_reconnect, monkeypatch):
+    """握手头去除首尾空白，且即使 _extra_kwargs 含 api_key 也不会出现在首帧中。"""
+    callback = RecorderCallback()
+    recognizer = soniox_mod.SonioxSpeechRecognizer(
+        callback=callback,
+        api_key="  test-key-with-space \n",
+        language_hints=["zh", "en"],
+        context={"terms": ["HotWord"]},
+    )
+    recognizer._extra_kwargs["api_key"] = "should-not-leak"
+    factory = WsFactory()
+    fake = factory.queue(FakeWebSocket())
+    monkeypatch.setattr(soniox_mod, "ws_connect", factory)
+
+    recognizer.start()
+    assert wait_until(lambda: recognizer._connected and recognizer._ws is fake)
+
+    assert factory.connect_calls == [
+        (
+            (soniox_mod.SONIOX_WEBSOCKET_URL,),
+            {"additional_headers": {"Authorization": "Bearer test-key-with-space"}},
+        )
+    ]
+    config_msg = json.loads(fake.sent[0])
+    assert "api_key" not in config_msg
+    assert "test-key-with-space" not in fake.sent[0]
+    assert "should-not-leak" not in fake.sent[0]
+    assert config_msg["language_hints"] == ["zh", "en"]
+    assert "HotWord" in config_msg["context"]["terms"]
+
+    recognizer.stop()
+
+
+def test_connect_rejects_empty_api_key(fast_reconnect, monkeypatch):
+    """空或纯空白 API Key 应直接报错，不发起无鉴权 WebSocket 握手。"""
+    callback = RecorderCallback()
+    recognizer = soniox_mod.SonioxSpeechRecognizer(
+        callback=callback,
+        api_key="   ",
+    )
+    factory = WsFactory()
+    monkeypatch.setattr(soniox_mod, "ws_connect", factory)
+
+    with pytest.raises(ValueError, match="Soniox API Key"):
+        recognizer.start()
+
+    assert factory.connected_count == 0
+    assert recognizer._connected is False
+    assert recognizer._ws is None
+

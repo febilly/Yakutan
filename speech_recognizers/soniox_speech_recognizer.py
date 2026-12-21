@@ -122,8 +122,12 @@ class SonioxSpeechRecognizer(SpeechRecognizer):
         """
         try:
             print("[Soniox] Connecting to Soniox...")
+            auth_headers = self._build_auth_headers()
             refresh_system_proxy_env()
-            ws = ws_connect(SONIOX_WEBSOCKET_URL)
+            ws = ws_connect(
+                SONIOX_WEBSOCKET_URL,
+                additional_headers=auth_headers,
+            )
             
             # 构建配置消息
             config = self._build_config()
@@ -211,10 +215,16 @@ class SonioxSpeechRecognizer(SpeechRecognizer):
             with self._lock:
                 self._reconnecting = False
 
+    def _build_auth_headers(self) -> Dict[str, str]:
+        """构建 Soniox WebSocket 握手鉴权请求头。"""
+        api_key = str(self._api_key or "").strip()
+        if not api_key:
+            raise ValueError("Soniox API Key 未设置")
+        return {"Authorization": f"Bearer {api_key}"}
+
     def _build_config(self) -> Dict[str, Any]:
         """构建发送给 Soniox 的配置消息"""
         config: Dict[str, Any] = {
-            "api_key": self._api_key,
             "model": self._model,
             "audio_format": self._audio_format,
             "sample_rate": self._sample_rate,
@@ -312,8 +322,9 @@ class SonioxSpeechRecognizer(SpeechRecognizer):
         if context_payload:
             config["context"] = context_payload
         
-        # 合并额外参数
+        # 合并额外参数（鉴权改走握手请求头，首帧不再携带 api_key）
         config.update(self._extra_kwargs)
+        config.pop("api_key", None)
         
         return config
 
