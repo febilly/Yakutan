@@ -2835,6 +2835,10 @@ function loadAPIKeys() {
 
     const sonioxKey = localStorage.getItem('soniox_api_key');
     if (sonioxKey) document.getElementById('soniox-api-key').value = sonioxKey;
+    const sonioxRegionSelect = document.getElementById('soniox-region');
+    if (sonioxRegionSelect) {
+        sonioxRegionSelect.value = sanitizeSonioxRegion(localStorage.getItem('soniox_region'));
+    }
 
     const activeTemplate = ensureSelectedLLMTemplate();
     const storedTemplateKey = getStoredLLMTemplateKey(activeTemplate);
@@ -2926,6 +2930,18 @@ function loadAPIKeys() {
 
     // Key 输入框已按当前模板回填完毕；此后空值写入才代表用户真的清空了 Key。
     llmSecretInputsHydrated = true;
+}
+
+function sanitizeSonioxRegion(value) {
+    const region = String(value || '').trim().toLowerCase();
+    return ['us', 'eu', 'jp'].includes(region) ? region : 'us';
+}
+
+function handleSonioxRegionChange(event) {
+    const region = sanitizeSonioxRegion(event.target.value);
+    event.target.value = region;
+    localStorage.setItem('soniox_region', region);
+    onSettingChange(event.target);
 }
 
 // 处理国际版端点开关变化
@@ -3155,6 +3171,13 @@ function loadConfigFromLocalStorage() {
                 document.getElementById('use-international-endpoint').checked = useInternational;
                 localStorage.setItem('use_international_endpoint', useInternational.toString());
                 updateAsrOptionsForInternational(useInternational);
+
+                const sonioxRegion = sanitizeSonioxRegion(config.asr.soniox_region);
+                const sonioxRegionSelect = document.getElementById('soniox-region');
+                if (sonioxRegionSelect) {
+                    sonioxRegionSelect.value = sonioxRegion;
+                }
+                localStorage.setItem('soniox_region', sonioxRegion);
             }
 
             applyVadConfig(resolveVadConfig(config));
@@ -3509,6 +3532,12 @@ function applyServerConfigPayload(config) {
     document.getElementById('use-international-endpoint').checked = useInternational;
     localStorage.setItem('use_international_endpoint', useInternational.toString());
     updateAsrOptionsForInternational(useInternational);
+    const sonioxRegion = sanitizeSonioxRegion(config.asr.soniox_region);
+    const sonioxRegionSelect = document.getElementById('soniox-region');
+    if (sonioxRegionSelect) {
+        sonioxRegionSelect.value = sonioxRegion;
+    }
+    localStorage.setItem('soniox_region', sonioxRegion);
 
     document.getElementById('language-detector').value = config.language_detector.type;
     applySourceLanguageInputFromStored(config.translation.source_language);
@@ -3725,6 +3754,7 @@ function saveConfigToLocalStorage() {
                 preferred_backend: sanitizeAsrBackendValue(document.getElementById('asr-backend').value),
                 enable_hot_words: document.getElementById('enable-hot-words').checked,
                 use_international_endpoint: document.getElementById('use-international-endpoint').checked,
+                soniox_region: sanitizeSonioxRegion(document.getElementById('soniox-region')?.value),
             },
             vad: getVadConfigFromForm(),
             language_detector: {
@@ -3979,6 +4009,7 @@ async function saveConfig(autoSave = false) {
                 preferred_backend: sanitizeAsrBackendValue(document.getElementById('asr-backend').value),
                 enable_hot_words: document.getElementById('enable-hot-words').checked,
                 use_international_endpoint: document.getElementById('use-international-endpoint').checked,
+                soniox_region: sanitizeSonioxRegion(document.getElementById('soniox-region')?.value),
             },
             vad: getVadConfigFromForm(),
             language_detector: {

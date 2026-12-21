@@ -542,6 +542,9 @@ def get_config_dict():
             'keepalive_interval': config.KEEPALIVE_INTERVAL,
             'enable_hot_words': config.ENABLE_HOT_WORDS,
             'use_international_endpoint': config.USE_INTERNATIONAL_ENDPOINT,
+            'soniox_region': config.sanitize_soniox_region(
+                getattr(config, 'SONIOX_REGION', config.DEFAULT_SONIOX_REGION)
+            ),
         },
         'vad': _vad_config_dict(),
         # 翻译配置
@@ -667,6 +670,10 @@ def update_config(config_data):
                 config.ENABLE_HOT_WORDS = asr['enable_hot_words']
             if 'use_international_endpoint' in asr:
                 config.USE_INTERNATIONAL_ENDPOINT = bool(asr['use_international_endpoint'])
+            if 'soniox_region' in asr:
+                region = config.sanitize_soniox_region(asr['soniox_region'])
+                config.SONIOX_REGION = region
+                config.SONIOX_WEBSOCKET_URL = config.SONIOX_REGION_ENDPOINTS[region]
 
         if 'vad' in config_data and config_data['vad']:
             vad = config_data['vad']

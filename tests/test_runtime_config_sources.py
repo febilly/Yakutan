@@ -262,3 +262,55 @@ def test_recognizer_credentials_ignore_inherited_environment(monkeypatch):
     assert recognizer_factory.dashscope.api_key == "<your-dashscope-api-key>"
     assert recognizer_factory.is_backend_available("soniox") is False
     assert recognizer_factory._resolve_doubao_credentials() == (None, None, None)
+
+
+def test_ui_soniox_region_updates_websocket_url(monkeypatch):
+    from ui import app as ui_app
+
+    monkeypatch.setattr(config, "SONIOX_REGION", "us")
+    monkeypatch.setattr(config, "SONIOX_WEBSOCKET_URL", config.SONIOX_REGION_ENDPOINTS["us"])
+
+    success, _message_id, _ = ui_app.update_config({"asr": {"soniox_region": "jp"}})
+    assert success is True
+    assert config.SONIOX_REGION == "jp"
+    assert config.SONIOX_WEBSOCKET_URL == "wss://stt-rt.jp.soniox.com/transcribe-websocket"
+    assert ui_app.get_config_dict()["asr"]["soniox_region"] == "jp"
+
+    success, _message_id, _ = ui_app.update_config({"asr": {"soniox_region": "invalid"}})
+    assert success is True
+    assert config.SONIOX_REGION == "us"
+    assert config.SONIOX_WEBSOCKET_URL == "wss://stt-rt.soniox.com/transcribe-websocket"
+
+
+def test_cli_env_reads_soniox_region_and_websocket_url(monkeypatch):
+    monkeypatch.setattr(config, "SONIOX_REGION", "us")
+    monkeypatch.setattr(config, "SONIOX_WEBSOCKET_URL", config.SONIOX_REGION_ENDPOINTS["us"])
+    monkeypatch.setenv("SONIOX_REGION", "eu")
+    monkeypatch.delenv("SONIOX_WEBSOCKET_URL", raising=False)
+
+    config.apply_cli_env()
+    assert config.SONIOX_REGION == "eu"
+    assert config.SONIOX_WEBSOCKET_URL == "wss://stt-rt.eu.soniox.com/transcribe-websocket"
+
+    monkeypatch.setenv("SONIOX_WEBSOCKET_URL", "wss://stt-rt.jp.soniox.com/transcribe-websocket")
+    config.apply_cli_env()
+    assert config.SONIOX_WEBSOCKET_URL == "wss://stt-rt.jp.soniox.com/transcribe-websocket"
+
+
+def test_factory_passes_configured_soniox_websocket_url(monkeypatch):
+    from speech_recognizers import recognizer_factory
+
+    captured = {}
+
+    class DummySoniox:
+        def __init__(self, callback, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setenv("SONIOX_WEBSOCKET_URL", "wss://ignored-env.example/ws")
+    monkeypatch.setattr(config, "SONIOX_API_KEY", "test-key")
+    monkeypatch.setattr(config, "SONIOX_WEBSOCKET_URL", "wss://stt-rt.jp.soniox.com/transcribe-websocket")
+    monkeypatch.setattr(recognizer_factory, "SonioxSpeechRecognizer", DummySoniox)
+    monkeypatch.setattr(recognizer_factory, "WEBSOCKETS_AVAILABLE", True)
+
+    recognizer_factory.create_recognizer(backend="soniox", callback=object())
+    assert captured["websocket_url"] == "wss://stt-rt.jp.soniox.com/transcribe-websocket"

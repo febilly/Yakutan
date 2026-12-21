@@ -78,8 +78,29 @@ DASHSCOPE_RECOGNITION_URL_INTERNATIONAL = 'wss://dashscope-intl.aliyuncs.com/api
 # Soniox 配置
 # ============================================================================
 
-# Soniox WebSocket URL
-SONIOX_WEBSOCKET_URL = 'wss://stt-rt.soniox.com/transcribe-websocket'
+# Soniox 地域与 WebSocket URL 映射
+SONIOX_REGION_ENDPOINTS = {
+    'us': 'wss://stt-rt.soniox.com/transcribe-websocket',
+    'eu': 'wss://stt-rt.eu.soniox.com/transcribe-websocket',
+    'jp': 'wss://stt-rt.jp.soniox.com/transcribe-websocket',
+}
+DEFAULT_SONIOX_REGION = 'us'
+
+
+def sanitize_soniox_region(value) -> str:
+    region = str(value or '').strip().lower()
+    return region if region in SONIOX_REGION_ENDPOINTS else DEFAULT_SONIOX_REGION
+
+
+def resolve_soniox_websocket_url(region=None, websocket_url=None) -> str:
+    explicit = str(websocket_url or '').strip()
+    if explicit:
+        return explicit
+    return SONIOX_REGION_ENDPOINTS[sanitize_soniox_region(region)]
+
+
+SONIOX_REGION = DEFAULT_SONIOX_REGION
+SONIOX_WEBSOCKET_URL = SONIOX_REGION_ENDPOINTS[DEFAULT_SONIOX_REGION]
 
 # Soniox 模型
 SONIOX_MODEL = 'stt-rt-v3'
@@ -667,7 +688,8 @@ def apply_cli_env() -> None:
     global HYMT2_BACKEND, HYMT2_LOCAL_DEVICE
     global HYMT2_WEBSOCKET_URL, HYMT2_TIMEOUT_SECONDS, HYMT2_MAX_RETRIES
     global DASHSCOPE_API_KEY, DEEPL_API_KEY, LLM_API_KEY, OPENAI_API_KEY
-    global SONIOX_API_KEY, DOUBAO_API_KEY, DOUBAO_APP_ID, DOUBAO_ACCESS_KEY
+    global SONIOX_API_KEY, SONIOX_REGION, SONIOX_WEBSOCKET_URL
+    global DOUBAO_API_KEY, DOUBAO_APP_ID, DOUBAO_ACCESS_KEY
     global LLM_APP_URL, LLM_APP_TITLE
     global PANEL_WIDTH
     global OSC_SEND_TARGET_PORT, OSC_COMPAT_MODE, OSC_COMPAT_LISTEN_PORT
@@ -769,6 +791,13 @@ def apply_cli_env() -> None:
     LLM_API_KEY = _read_first_env('LLM_API_KEY', 'OPENROUTER_API_KEY')
     OPENAI_API_KEY = _read_first_env('OPENAI_API_KEY')
     SONIOX_API_KEY = _read_first_env('SONIOX_API_KEY')
+    SONIOX_REGION = sanitize_soniox_region(
+        _read_first_env('SONIOX_REGION', default=SONIOX_REGION)
+    )
+    SONIOX_WEBSOCKET_URL = resolve_soniox_websocket_url(
+        SONIOX_REGION,
+        _read_first_env('SONIOX_WEBSOCKET_URL', default=''),
+    )
     DOUBAO_API_KEY = _read_first_env('DOUBAO_API_KEY')
     DOUBAO_APP_ID = _read_first_env('DOUBAO_APP_ID')
     DOUBAO_ACCESS_KEY = _read_first_env('DOUBAO_ACCESS_KEY')
@@ -812,6 +841,7 @@ def get_default_ui_config() -> dict:
             'keepalive_interval': 30,
             'enable_hot_words': True,
             'use_international_endpoint': False,
+            'soniox_region': DEFAULT_SONIOX_REGION,
         },
         'vad': {
             'enabled': True,

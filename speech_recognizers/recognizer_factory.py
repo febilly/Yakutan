@@ -318,6 +318,7 @@ def create_recognizer(
         
         recognition_kwargs = {
             'api_key': api_key,
+            'websocket_url': getattr(config, 'SONIOX_WEBSOCKET_URL', None),
             'model': getattr(config, 'SONIOX_MODEL', 'stt-rt-v3'),
             'sample_rate': sample_rate,
             'num_channels': 1,

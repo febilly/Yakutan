@@ -511,3 +511,27 @@ def test_connect_rejects_empty_api_key(fast_reconnect, monkeypatch):
     assert recognizer._connected is False
     assert recognizer._ws is None
 
+
+def test_connect_uses_explicit_websocket_url(fast_reconnect, monkeypatch):
+    """显式传入 websocket_url 时优先使用该端点，而非默认常量。"""
+    custom_url = "wss://stt-rt.jp.soniox.com/transcribe-websocket"
+    callback = RecorderCallback()
+    recognizer = soniox_mod.SonioxSpeechRecognizer(
+        callback=callback,
+        api_key="regional-key",
+        websocket_url=custom_url,
+    )
+    factory = WsFactory()
+    fake = factory.queue(FakeWebSocket())
+    monkeypatch.setattr(soniox_mod, "ws_connect", factory)
+
+    recognizer.start()
+    assert wait_until(lambda: recognizer._connected and recognizer._ws is fake)
+
+    assert factory.connect_calls == [
+        (
+            (custom_url,),
+            {"additional_headers": {"Authorization": "Bearer regional-key"}},
+        )
+    ]
+    recognizer.stop()

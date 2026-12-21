@@ -55,6 +55,7 @@ class SonioxSpeechRecognizer(SpeechRecognizer):
         enable_endpoint_detection: bool = True,
         enable_language_identification: bool = False,
         context: Optional[Dict[str, Any]] = None,
+        websocket_url: Optional[str] = None,
         **extra_kwargs: Any
     ) -> None:
         if not WEBSOCKETS_AVAILABLE:
@@ -77,6 +78,7 @@ class SonioxSpeechRecognizer(SpeechRecognizer):
         
         # 配置参数
         self._api_key = os.environ.get("SONIOX_API_KEY", "") if api_key is None else api_key
+        self._websocket_url = str(websocket_url or "").strip()
         self._model = model
         self._sample_rate = sample_rate
         self._num_channels = num_channels
@@ -125,7 +127,7 @@ class SonioxSpeechRecognizer(SpeechRecognizer):
             auth_headers = self._build_auth_headers()
             refresh_system_proxy_env()
             ws = ws_connect(
-                SONIOX_WEBSOCKET_URL,
+                self._websocket_url or SONIOX_WEBSOCKET_URL,
                 additional_headers=auth_headers,
             )
             

@@ -557,9 +557,21 @@
                             </small>
                         </div>
 
-                        <div class="api-key-group">
+                        <div class="api-key-group" id="soniox-key-group">
                             <label for="soniox-api-key" data-i18n="label.sonioxKey">Soniox API Key（可选）</label>
-                            <input type="password" id="soniox-api-key" class="form-control" placeholder="...">
+                            <div class="key-row">
+                                <input type="password" id="soniox-api-key" class="form-control" placeholder="...">
+                                <div class="key-row-side">
+                                    <label for="soniox-region" data-i18n="label.sonioxRegion">地域</label>
+                                    <select id="soniox-region" class="form-control key-row-select"
+                                        onchange="handleSonioxRegionChange(event)"
+                                        data-restart-required="true">
+                                        <option value="us" data-i18n="option.sonioxRegion.us">美国</option>
+                                        <option value="eu" data-i18n="option.sonioxRegion.eu">欧洲</option>
+                                        <option value="jp" data-i18n="option.sonioxRegion.jp">日本</option>
+                                    </select>
+                                </div>
+                            </div>
                             <small class="form-text">
                                 <span data-i18n="hint.sonioxKey">支持60+语言的语音识别。</span>
                                 <a href="https://console.soniox.com/" target="_blank" data-i18n="link.getApiKey">获取API
